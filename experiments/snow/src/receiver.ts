@@ -128,7 +128,7 @@ export class SnowReceiver extends FrontEnd {
     clock('header');
     if (!this.settle(found, warp, frames, wasLocked)) return report;
     report.locked = true;
-    report.pitch = found.quad.reduce((s, f) => s + f.pitch, 0) / 4;
+    report.pitch = this.cameraPitch(found);
     report.frames = frames!.filter((f) => f >= 0);
     this.readSlots(grid, amplitude, frames!, report);
     this.judge(report);

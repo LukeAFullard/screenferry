@@ -62,6 +62,10 @@ describe('screen to camera', () => {
     send({ bytes: 6_000, camera: { lens: 0.03 } });
     send({ bytes: 6_000, camera: { lens: -0.02 } });
   });
+  it('reads dots that are large in the picture', () => {
+    const camera = { width: 1920, height: 1080 };
+    expect(send({ bytes: 6_000, cols: 10, rows: 8, camera })).toBeLessThan(10);
+  });
   it('shares the work between receivers', () => {
     send({ bytes: 15_000, parts: 3 });
   });

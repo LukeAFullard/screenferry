@@ -121,6 +121,27 @@ export interface Lock {
   fresh?: boolean;
 }
 
+const pitchOf = ({ quad }: Lock): number => quad.reduce((s, f) => s + f.pitch, 0) / 4;
+
+/** Averages blocks of `n` x `n` pixels. */
+function average({ data, width, height }: LumaImage, n: number): LumaImage {
+  const w = Math.floor(width / n),
+    h = Math.floor(height / n);
+  const out = new Uint8Array(w * h);
+  const row = new Uint32Array(w);
+  const scale = 1 / (n * n);
+  for (let y = 0; y < h; y++) {
+    row.fill(n * n * 0.5);
+    for (let j = 0; j < n; j++) {
+      let at = (y * n + j) * width;
+      for (let x = 0; x < w; x++) for (let i = 0; i < n; i++) row[x] += data[at++];
+    }
+    const to = y * w;
+    for (let x = 0; x < w; x++) out[to + x] = row[x] * scale;
+  }
+  return { data: out, width: w, height: h };
+}
+
 /**
  * What every receiver does first: find the picture, work out how it is bent,
  * learn what the lens did to it, and read its headers.
@@ -129,6 +150,11 @@ export abstract class FrontEnd {
   protected readonly k = new Kernel();
   protected readonly opts: Required<ReceiverOptions>;
   protected image = { width: 0, height: 0, src: 0, sum: 0, lin: 0 };
+  /** One for every size images have come in: the kernel's memory only ever grows. */
+  private readonly images = new Map<string, typeof this.image>();
+  /** Camera pixels averaged into one, each way. */
+  private bin = 1;
+  private size = '';
   private readonly scratch: number;
   private readonly lut: number;
   private readonly normalA: number;
@@ -241,23 +267,32 @@ export abstract class FrontEnd {
     };
   }
 
-  protected load(img: LumaImage): void {
+  /** Takes in a camera image. Returns it as the receiver will use it. */
+  protected load(raw: LumaImage): LumaImage {
     const { k } = this;
+    const size = `${raw.width}x${raw.height}`;
+    if (size !== this.size) this.lock = undefined;
+    this.size = size;
+    this.chooseBin(Math.min(raw.width, raw.height));
+    const img = this.bin === 1 ? raw : average(raw, this.bin);
     const { width: w, height: h } = img;
-    if (this.image.width !== w || this.image.height !== h) {
-      this.image = {
+    const key = `${w}x${h}`;
+    let image = this.images.get(key);
+    if (!image) {
+      image = {
         width: w,
         height: h,
         src: k.alloc(w * h),
         sum: k.alloc((w + 1) * (h + 1) * 4),
         lin: k.alloc(w * h * 2),
       };
-      this.lock = undefined;
+      this.images.set(key, image);
     }
+    this.image = image;
     k.u8(this.image.src, w * h).set(img.data.subarray(0, w * h));
     if (this.lock && !this.wholePlanes) {
       this.wholeImage = false; // `locate` lights the corners as it needs them
-      return;
+      return img;
     }
     // While tracking, only the rows the frame spans are needed.
     let y0 = 0,
@@ -270,6 +305,31 @@ export abstract class FrontEnd {
     }
     k.fn.linearize(this.image.src, w, y0, y1, this.lut, this.image.lin);
     this.wholeImage = y0 === 0 && y1 === h;
+    return img;
+  }
+
+  /**
+   * Dots need two or three pixels each way. Where they have far more, as when
+   * the camera is close to a small sender, averages are less noisy, and less work.
+   */
+  private chooseBin(side: number): void {
+    const { lock, bin } = this;
+    const pitch = lock ? pitchOf(lock) : 0;
+    let next = bin;
+    if (!lock) next = 1;
+    else if (pitch > 5 && side / (2 * bin) >= 240) next = 2 * bin;
+    else if (pitch < 1.9 && bin > 1) next = bin / 2;
+    if (next === bin) return;
+    this.bin = next;
+    if (!lock) return;
+    const s = bin / next;
+    const quad = lock.quad.map((f) => ({ ...f, x: f.x * s, y: f.y * s, pitch: f.pitch * s }));
+    this.lock = { ...lock, quad, bend: lock.bend.map((v) => v * s) };
+  }
+
+  /** Dot size in the camera's own pixels. */
+  protected cameraPitch(lock: Lock): number {
+    return pitchOf(lock) * this.bin;
   }
 
   protected gridFor(cols: number, rows: number): Grid {

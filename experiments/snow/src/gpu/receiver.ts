@@ -86,7 +86,7 @@ export class SnowGpuReceiver extends FrontEnd {
   }
 
   /** Everything that depends on the capture before; resolves once the chip has the rest in hand. */
-  private async start(img: LumaImage): Promise<{ report: Promise<CaptureReport> }> {
+  private async start(raw: LumaImage): Promise<{ report: Promise<CaptureReport> }> {
     const report: CaptureReport = {
       locked: false,
       frames: [],
@@ -100,7 +100,7 @@ export class SnowGpuReceiver extends FrontEnd {
     };
     const nothing = { report: Promise.resolve(report) };
     const clock = this.stopwatch();
-    this.load(img);
+    const img = this.load(raw);
     clock('load');
     const found = this.locate();
     clock('locate');
@@ -139,7 +139,7 @@ export class SnowGpuReceiver extends FrontEnd {
     clock('header');
     if (!this.settle(found, warp, frames, wasLocked)) return nothing;
     report.locked = true;
-    report.pitch = found.quad.reduce((s, f) => s + f.pitch, 0) / 4;
+    report.pitch = this.cameraPitch(found);
     report.frames = frames!.filter((f) => f >= 0);
     const done = this.decode(grid, amplitude, frames!, report);
     clock('submit');
