@@ -1,0 +1,163 @@
+import { LDPC_SHIFTS } from './ldpc-tables.ts';
+
+/**
+ * Quasi-cyclic LDPC code: every codeword is 24 blocks of `Z` bits. Parity is
+ * dual-diagonal, so encoding is a handful of block XORs, and decoding is
+ * layered normalized min-sum on soft inputs (log-likelihood ratios).
+ *
+ * Soft input is the point. A QR decoder is told "black" or "white" per module;
+ * this one is told "black, but I would not bet on it", which is worth roughly
+ * 2 dB and lets several weak looks at a block add up to one good one.
+ */
+export const Z = 168;
+export const COLS = 24;
+export const N = Z * COLS; // 4032 coded bits
+
+/** Code rates selectable per transfer; the index is what travels in the header. */
+export const RATES = [
+  { name: '1/2', rows: 12 },
+  { name: '2/3', rows: 8 },
+  { name: '3/4', rows: 6 },
+  { name: '5/6', rows: 4 },
+] as const;
+
+const NORMALIZATION = 0.78;
+
+export class Ldpc {
+  readonly rateIndex: number;
+  readonly rows: number;
+  readonly infoCols: number;
+  /** Information bits per codeword. */
+  readonly k: number;
+  readonly infoBytes: number;
+  /** Per layer: participating columns and their shifts. */
+  private readonly layers: { cols: Int32Array; shifts: Int32Array; offset: number }[] = [];
+  private readonly messages: Float32Array;
+  private readonly shiftTable: number[][];
+
+  constructor(rateIndex: number, table: number[][] = LDPC_SHIFTS[rateIndex]) {
+    this.rateIndex = rateIndex;
+    this.rows = RATES[rateIndex].rows;
+    this.infoCols = COLS - this.rows;
+    this.k = this.infoCols * Z;
+    this.infoBytes = this.k >> 3;
+    this.shiftTable = table;
+    let edges = 0;
+    for (let i = 0; i < this.rows; i++) {
+      const cols: number[] = [];
+      const shifts: number[] = [];
+      for (let j = 0; j < COLS; j++) {
+        if (table[i][j] >= 0) {
+          cols.push(j * Z);
+          shifts.push(table[i][j]);
+        }
+      }
+      this.layers.push({
+        cols: Int32Array.from(cols),
+        shifts: Int32Array.from(shifts),
+        offset: edges,
+      });
+      edges += cols.length * Z;
+    }
+    this.messages = new Float32Array(edges);
+  }
+
+  /** Expands `infoBytes` of data into `N` bits (one per byte, 0/1) in `out`. */
+  encode(info: Uint8Array, out: Uint8Array): void {
+    const { k, rows, infoCols } = this;
+    for (let i = 0; i < k; i++) out[i] = (info[i >> 3] >> (7 - (i & 7))) & 1;
+    const lambda = new Uint8Array(rows * Z);
+    for (let i = 0; i < rows; i++) {
+      for (let j = 0; j < infoCols; j++) {
+        const s = this.shiftTable[i][j];
+        if (s < 0) continue;
+        for (let r = 0; r < Z; r++) lambda[i * Z + r] ^= out[j * Z + ((r + s) % Z)];
+      }
+    }
+    const p = k;
+    for (let r = 0; r < Z; r++) {
+      let x = 0;
+      for (let i = 0; i < rows; i++) x ^= lambda[i * Z + r];
+      out[p + r] = x;
+    }
+    const first = this.shiftTable[0][infoCols];
+    const mid = rows >> 1;
+    for (let i = 0; i < rows - 1; i++) {
+      for (let r = 0; r < Z; r++) {
+        let x = lambda[i * Z + r];
+        if (i === 0) x ^= out[p + ((r + first) % Z)];
+        else x ^= out[p + i * Z + r];
+        if (i === mid) x ^= out[p + r];
+        out[p + (i + 1) * Z + r] = x;
+      }
+    }
+  }
+
+  /**
+   * Decodes LLRs (positive = bit 0) in place. Returns the iteration count on
+   * success, or 0 if parity never converged. `llr` holds posteriors after.
+   */
+  decode(llr: Float32Array, maxIterations = 12): number {
+    const msg = this.messages.fill(0);
+    const v = new Float32Array(COLS);
+    const idx = new Int32Array(COLS);
+    for (let it = 1; it <= maxIterations; it++) {
+      let bad = 0;
+      for (const { cols, shifts, offset } of this.layers) {
+        const d = cols.length;
+        for (let r = 0; r < Z; r++) {
+          const m = offset + r * d;
+          let min1 = 1e30;
+          let min2 = 1e30;
+          let at = 0;
+          let sign = 0;
+          let hard = 0;
+          for (let e = 0; e < d; e++) {
+            let c = r + shifts[e];
+            if (c >= Z) c -= Z;
+            c += cols[e];
+            idx[e] = c;
+            const post = llr[c];
+            if (post < 0) hard ^= 1;
+            const x = post - msg[m + e];
+            v[e] = x;
+            const a = x < 0 ? -x : x;
+            if (x < 0) sign ^= 1;
+            if (a < min1) {
+              min2 = min1;
+              min1 = a;
+              at = e;
+            } else if (a < min2) min2 = a;
+          }
+          bad |= hard;
+          min1 *= NORMALIZATION;
+          min2 *= NORMALIZATION;
+          for (let e = 0; e < d; e++) {
+            const mag = e === at ? min2 : min1;
+            const neg = sign ^ (v[e] < 0 ? 1 : 0);
+            const u = neg ? -mag : mag;
+            msg[m + e] = u;
+            llr[idx[e]] = v[e] + u;
+          }
+        }
+      }
+      if (!bad && this.check(llr)) return it;
+    }
+    return this.check(llr) ? maxIterations : 0;
+  }
+
+  private check(llr: Float32Array): boolean {
+    for (const { cols, shifts } of this.layers) {
+      for (let r = 0; r < Z; r++) {
+        let x = 0;
+        for (let e = 0; e < cols.length; e++) {
+          let c = r + shifts[e];
+          if (c >= Z) c -= Z;
+          if (llr[cols[e] + c] < 0) x ^= 1;
+        }
+        if (x) return false;
+      }
+    }
+    return true;
+  }
+}
