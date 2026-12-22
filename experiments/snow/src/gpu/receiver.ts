@@ -57,6 +57,11 @@ export class SnowGpuReceiver extends FrontEnd {
     return new SnowGpuReceiver(await SnowGpu.create());
   }
 
+  /** Settles, with the reason, if the chip stops working. Start afresh on the processor then. */
+  get failed(): Promise<string> {
+    return this.gpu.failed;
+  }
+
   stop(): void {
     this.gpu.destroy();
   }
@@ -117,7 +122,7 @@ export class SnowGpuReceiver extends FrontEnd {
       this.k.f32(picks.from.planes, samples.length).set(samples),
     );
     clock('straighten');
-    const amplitude = this.adapt(grid, picks.from);
+    const amplitude = this.adapt(found, picks.from);
     clock('learn');
     const { k } = this;
     k.fn.equalizeAt(
@@ -309,8 +314,9 @@ export class SnowGpuReceiver extends FrontEnd {
             measured.reduce((s, v) => s + v, 0),
           ),
       );
-    if (transfer === this.transfer)
-      results.forEach((r, i) => this.collect(tasks[i], r, header, report));
+    if (transfer !== this.transfer) return report;
+    results.forEach((r, i) => this.collect(tasks[i], r, header, report));
+    this.judge(report);
     return report;
   }
 

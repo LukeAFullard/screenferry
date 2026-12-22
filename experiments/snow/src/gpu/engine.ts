@@ -129,7 +129,9 @@ interface Board {
 
 /** Runs the receiver's heavy steps on the graphics chip. Knows nothing about files or frames. */
 export class SnowGpu {
-  readonly device: GPUDevice;
+  /** Says why, if the chip stops working: a driver reset, no memory left. */
+  readonly failed: Promise<string>;
+  private readonly device: GPUDevice;
   private readonly pipelines: Record<Pass, GPUComputePipeline>;
   private photo: GPUTexture | undefined;
   private light: GPUTexture | undefined;
@@ -146,6 +148,10 @@ export class SnowGpu {
 
   private constructor(device: GPUDevice, pipelines: Record<Pass, GPUComputePipeline>) {
     this.device = device;
+    this.failed = new Promise((resolve) => {
+      device.onuncapturederror = ({ error }) => resolve(error.message);
+      void device.lost.then(({ reason, message }) => reason !== 'destroyed' && resolve(message));
+    });
     this.pipelines = pipelines;
     const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     const store = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;

@@ -15,17 +15,21 @@ interface Link {
   rows?: number;
   depth?: 1 | 2;
   parts?: number;
+  /** One that was busy with something else before. */
+  receiver?: SnowReceiver;
   camera?: Partial<ChannelOptions>;
   spoil?: (shot: Luma, k: number) => void;
 }
 
-function send({ bytes, cols = 16, rows = 9, depth = 1, parts = 1, camera, spoil }: Link) {
+function send({ bytes, cols = 16, rows = 9, depth = 1, parts = 1, receiver, camera, spoil }: Link) {
   const next = xorshift32(bytes + depth);
   const file = Uint8Array.from({ length: bytes }, () => next() >>> 11);
   const encoder = new SnowEncoder(file, { cols, rows, depth });
   const { width, height } = encoder.layout;
   const channel = new Channel({ ...SMALL, ...camera });
-  const receivers = Array.from({ length: parts }, (_, part) => new SnowReceiver({ part, parts }));
+  const receivers = receiver
+    ? [receiver]
+    : Array.from({ length: parts }, (_, part) => new SnowReceiver({ part, parts }));
   const assembler = new SnowAssembler();
   let captures = 0;
   for (; captures < 24 && !assembler.complete; captures++) {
@@ -70,6 +74,12 @@ describe('screen to camera', () => {
           data.fill(90, y * width, y * width + width * 0.3);
       },
     });
+  });
+  it('starts over when the sender or the lens changes', () => {
+    const receiver = new SnowReceiver();
+    send({ bytes: 6_000, camera: { lens: 0.03 }, receiver });
+    expect(send({ bytes: 6_000, camera: { lens: -0.02 }, receiver })).toBeLessThan(12);
+    expect(send({ bytes: 6_000, cols: 13, rows: 8, receiver })).toBeLessThan(12);
   });
   it('finds nothing in pictures without a sender', () => {
     const next = xorshift32(5);

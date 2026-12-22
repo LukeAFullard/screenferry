@@ -6,6 +6,7 @@ import {
   STEP,
   type CaptureReport,
   type Grid,
+  type Lock,
   type LumaImage,
   type ReceiverOptions,
 } from './front-end.ts';
@@ -109,7 +110,7 @@ export class SnowReceiver extends FrontEnd {
     clock('warp');
     this.rectify(grid, warp);
     clock('rectify');
-    const amplitude = this.learnChannel(grid);
+    const amplitude = this.learnChannel(found);
     clock('equalize');
     this.debug = {
       ...this.debug,
@@ -130,6 +131,7 @@ export class SnowReceiver extends FrontEnd {
     report.pitch = found.quad.reduce((s, f) => s + f.pitch, 0) / 4;
     report.frames = frames!.filter((f) => f >= 0);
     this.readSlots(grid, amplitude, frames!, report);
+    this.judge(report);
     clock('decode');
     return report;
   }
@@ -207,8 +209,9 @@ export class SnowReceiver extends FrontEnd {
 
   // ---------------------------------------------------------------- what did the lens do to it?
 
-  private learnChannel(grid: Grid): Float32Array {
-    const amplitude = this.adapt(grid, grid);
+  private learnChannel(found: Lock): Float32Array {
+    const { grid } = found;
+    const amplitude = this.adapt(found, grid);
     this.k.fn.equalize(
       grid.planes,
       grid.pw,

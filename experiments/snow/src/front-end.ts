@@ -74,6 +74,7 @@ const SCRATCH_BYTES = 1 << 17;
 const MAX_RINGS = 4096;
 export const STEP = 8;
 const ENOUGH_PILOTS = 4096;
+const PATIENCE = 4;
 export const TAPS = 37;
 /** Weak evidence for blocks not decoded yet is kept for this many blocks (4 KB each). */
 export const MAX_PARTIALS = 8192;
@@ -140,6 +141,9 @@ export abstract class FrontEnd {
   private readonly grids = new Map<number, Grid>();
   protected lock: Lock | undefined;
   private wholeImage = true;
+  /** Captures in a row that gave nothing, and how many to put up with before looking afresh. */
+  private barren = 0;
+  private patience = PATIENCE;
   private turn = 0;
   /** Consecutive captures in which a lock could not be confirmed by a readable header. */
   protected misses = 0;
@@ -191,12 +195,22 @@ export abstract class FrontEnd {
     this.done.add(generation * 256 + id);
   }
 
+  /** Notes whether the blocks of a capture could be read. */
+  protected judge({ tried, decoded }: CaptureReport): void {
+    if (decoded > 0) {
+      this.barren = 0;
+      this.patience = PATIENCE;
+    } else if (tried > 0) this.barren++;
+  }
+
   /** Keeps or drops the lock after a capture. Returns whether its headers were readable. */
   protected settle(found: Lock, warp: Warp, frames: number[] | null, wasLocked: boolean): boolean {
     if (!frames) {
+      this.barren++;
       // One unreadable capture (a blink, a smear) is no reason to start over; several are.
-      if (wasLocked && ++this.misses <= 8) this.lock = { ...found, bend: warp.bend, fresh: false };
-      else this.lock = undefined;
+      if (!wasLocked || ++this.misses > 8) this.lock = undefined;
+      // A fresh look that was no better than the old one changes nothing.
+      else if (!found.fresh) this.lock = { ...found, bend: warp.bend };
       return false;
     }
     this.misses = 0;
@@ -363,9 +377,15 @@ export abstract class FrontEnd {
         return k.f32(out, n * 4).slice();
       },
     });
+    let tracked: Lock | null = null;
     if (this.lock) {
       const { quad, seen } = trackQuad(view(), this.lock.quad);
-      if (seen.some(Boolean) || this.misses <= 2) return { ...this.lock, quad, seen };
+      if (seen.some(Boolean) || this.misses <= 2) tracked = { ...this.lock, quad, seen };
+      if (tracked && !(this.barren >= this.patience && seen.every(Boolean))) return tracked;
+      // The corners are there but nothing can be read. Perhaps this is another sender by now, or the
+      // bend went astray: look afresh, less and less often if that does not help either.
+      this.barren = 0;
+      this.patience = Math.min(64, this.patience * 2);
     }
     if (!this.wholeImage) k.fn.linearize(src, width, 0, height, this.lut, lin);
     this.wholeImage = true;
@@ -373,7 +393,7 @@ export abstract class FrontEnd {
       const lock = this.identify(quad);
       if (lock) return lock;
     }
-    return null;
+    return tracked;
   }
 
   /**
@@ -701,7 +721,7 @@ export abstract class FrontEnd {
    * Trains the equalizer on the pilots, and measures how strongly each of the
    * four frame phases shows in each cell. Returns amplitudes [phase * cells + cell].
    */
-  protected adapt(grid: Grid, from: Samples): Float32Array {
+  protected adapt({ grid, fresh }: Lock, from: Samples): Float32Array {
     const { k } = this;
     const { layout, pilots, which } = grid;
     const cells = layout.cols * layout.rows;
@@ -719,7 +739,7 @@ export abstract class FrontEnd {
     const target = k.f32(this.target, n);
     const taps = k.f32(grid.taps, TAPS);
     // The lens hardly changes between captures: start from last time's equalizer when there is one.
-    const warm = this.opts.equalize && this.lock?.grid === grid && this.misses === 0;
+    const warm = this.opts.equalize && !fresh && this.misses === 0;
     let amplitude = warm
       ? this.phaseAmplitudes(grid, this.applyAt(grid, from), 0.08)
       : this.phaseAmplitudes(grid, value, 0.16);
