@@ -18,7 +18,12 @@ if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 const next = xorshift32(99);
 const payload = Uint8Array.from({ length: extra.bytes ?? 3000000 }, () => next() >>> 9);
 
-const encoder = new SnowEncoder(payload, { cols: +cols, rows: +rows, rate: +rate, depth: extra.depth ?? 1 });
+const encoder = new SnowEncoder(payload, {
+  cols: +cols,
+  rows: +rows,
+  rate: +rate,
+  depth: extra.depth ?? 1,
+});
 delete extra.bytes;
 delete extra.depth;
 const base: Partial<ChannelOptions> = PRESETS[preset];

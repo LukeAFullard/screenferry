@@ -2,7 +2,7 @@ import { Camera } from '../../../src/scan/camera';
 import { SnowAssembler } from '../src/assembler.ts';
 import { SnowEncoder, symbolBytes } from '../src/encoder.ts';
 import { packFile, unpackFile } from '../src/file.ts';
-import { layoutFor, MARGIN } from '../src/layout.ts';
+import { CELL, layoutFor, MARGIN } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
 import type { LumaImage } from '../src/receiver.ts';
 import { fitScreen, type Fit } from './fit.ts';
@@ -10,7 +10,7 @@ import { DecodePool, FrameQueue, type Capture } from './pools.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const kb = (bytes: number): string =>
-  bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+  bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const nextPaint = (): Promise<number> => new Promise((r) => requestAnimationFrame(r));
 
@@ -291,15 +291,14 @@ async function receive(): Promise<void> {
       : (assembler.bytesReceived - recent[0].bytes) / seconds;
     numbers = [
       [assembler.complete ? 'Average speed' : 'Speed now', `${kb(rate)}/s`],
-      ['Received', `${kb(assembler.bytesReceived)} of ${kb(assembler.totalBytes ?? 0)}`],
+      ['Received', kb(assembler.bytesReceived)],
+      ['Of', kb(assembler.totalBytes ?? 0)],
       ['Blocks read', `${Math.round((100 * totals.decoded) / Math.max(1, totals.tried))}%`],
-      [
-        'Pictures a second',
-        `${(totals.captures / ((now - started) / 1000)).toFixed(0)}, ${dropped} skipped`,
-      ],
+      ['Pictures a second', (totals.captures / ((now - started) / 1000)).toFixed(0)],
+      ['Pictures skipped', String(dropped)],
       [
         'Camera',
-        size ? `${size.width} × ${size.height}, ${Math.round(fpsOf(video))} fps` : 'unknown',
+        size ? `${Math.min(size.width, size.height)}p, ${Math.round(fpsOf(video))} fps` : 'unknown',
       ],
       ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
       ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
@@ -488,19 +487,16 @@ $('run').onclick = () => void check();
 // ---------------------------------------------------------------- start
 
 {
-  // A real frame, standing still, as the page's picture.
-  const encoder = new SnowEncoder(sample.size ? new Uint8Array(4000) : new Uint8Array(1), {
-    cols: 24,
-    rows: 8,
-    rate: 3,
-  });
+  // Part of a real frame, standing still, as the page's picture. The corner rings are cut off,
+  // so that no camera takes it for a transfer.
+  const encoder = new SnowEncoder(new Uint8Array(4000), { cols: 26, rows: 10 });
   const { width, height } = encoder.layout;
   const still = $<HTMLCanvasElement>('still');
-  still.width = width;
-  still.height = height;
+  still.width = width - 2 * CELL;
+  still.height = height - 2 * CELL;
   const pixels = new ImageData(width, height);
   encoder.frame(0).forEach((v, i) => pixels.data.set([v, v, v, 255], i * 4));
-  still.getContext('2d')!.putImageData(pixels, 0, 0);
+  still.getContext('2d')!.putImageData(pixels, -CELL, -CELL);
 }
 describe();
 const wanted = location.hash.slice(1);

@@ -354,6 +354,13 @@ error to signal it. Sourcemaps (`dist/**/*.map`) are excluded from git to
 keep this manageable — they're still generated on disk and included in
 npm publishes, just not committed.
 
+## Experiments
+
+[`experiments/snow`](experiments/snow/README.md) is a much denser way to send
+files, which looks like TV static and decodes more like a radio than a barcode
+reader. It is not part of the package, and its speeds are simulated: it has not
+been tested on real devices yet. Demo page: `examples/snow.html`.
+
 ## API stability
 
 The public API is exactly what the package's root export (`import ... from
