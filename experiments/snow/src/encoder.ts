@@ -6,6 +6,8 @@ import {
   CELL_DATA,
   CELLS_PER_SLOT,
   layoutFor,
+  MAX_CELLS,
+  MIN_CELLS,
   PILOT_OFFSETS,
   PHASES,
   pilotBit,
@@ -54,6 +56,9 @@ export class SnowEncoder {
   private readonly size: number;
 
   constructor(payload: Uint8Array, opts: SnowEncodeOptions) {
+    for (const cells of [opts.cols, opts.rows])
+      if (!(cells >= MIN_CELLS && cells <= MAX_CELLS))
+        throw new RangeError(`SnowEncoder: a side needs ${MIN_CELLS} to ${MAX_CELLS} cells`);
     this.layout = layoutFor(opts.cols, opts.rows);
     this.rate = opts.rate ?? 3;
     this.depth = opts.depth ?? 1;

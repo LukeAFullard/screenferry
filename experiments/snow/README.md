@@ -97,6 +97,43 @@ they come. On the simulated captures it reads the same blocks as the processor's
 receiver, give or take a few hopeless ones. The demo times both on the device at
 hand and uses the faster, and goes back to the processor if the chip fails.
 
+## A file inside a video
+
+The **Video** tab puts a file inside a video clip: whoever films the screen while
+it plays, with the page open on Receive, gets the file. It works on the device,
+with the browser's own encoder, and reads the file back out of the finished
+video before offering it. Three looks:
+
+- **Panel**: a box of static in the picture.
+- **Film grain**: the static is mixed into the whole picture at a quarter of full
+  strength. It is plainly visible, like heavy grain. Only the corner rings are solid.
+- **Static at the end**: the clip is untouched, and full-screen static follows
+  for as long as the file needs.
+
+Sites compress uploads again, and that hurts static more than anything else in a
+video. So it changes only 7 to 15 times a second, with dots of 4 to 6 video
+pixels. These are the page's own videos, compressed a second time and then filmed
+by the simulated "typical" phone, hand-held at 30 fps. All files arrived identical.
+
+| Look, clip | Second compression | File  | Time   |
+| ----------------------------------- | ------------------ | ----- | ------ |
+| Panel, wide street scene            | 5 Mbps             | 60 KB | 1.86 s |
+| Panel, wide street scene            | 3 Mbps, 720p       | 60 KB | 1.93 s |
+| Panel, upright animation            | 5 Mbps             | 30 KB | 0.66 s |
+| Panel, upright animation            | 3 Mbps, 720p       | 30 KB | 0.66 s |
+| Film grain, animation with much detail | 6 Mbps          | 60 KB | 2.21 s |
+| Film grain, animation with much detail | 3 Mbps, 720p    | 60 KB | 2.21 s |
+| Static at the end                   | 5 Mbps             | 60 KB | 0.59 s |
+| Static at the end                   | 3 Mbps, 720p       | 60 KB | 0.59 s |
+
+What is not known: how the compression of any real site treats it (this was
+ffmpeg's x264), and how it looks to a real camera. Fainter grain, at 15 %, lost
+a quarter to two thirds of its blocks, so the page does not offer it.
+
+Before using this in public: a video with static needs a flicker warning, some
+broadcasters and sites have rules on flashing images, and codes inside video
+advertisements have US patents of their own.
+
 ## Try it
 
 `examples/snow.html` is a single self-contained page: send, receive, and a
@@ -144,6 +181,17 @@ node experiments/snow/tools/check-gpu.mjs
 sends whole files through the simulated camera to the WebGPU receiver. It needs
 Playwright, or a browser of your own to open the page it serves. CI does not
 run it.
+
+```bash
+node experiments/snow/tools/check-video.mjs clip.mp4 videos
+```
+
+makes a video in every look with the built page, and saves them in `videos`
+(needs Playwright; CI does not run it either). To compress one again and film it:
+
+```bash
+node experiments/snow/sim/watch.ts videos/panel.mp4 videos/inside.bin mbps=5 height=720
+```
 
 ```bash
 node experiments/snow/sim/bench.ts file:typical:44x24:3:30:bytes=700000 qr:typical:40:30
