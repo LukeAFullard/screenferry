@@ -56,6 +56,20 @@ interface Exports {
     flip: number,
     out: number,
   ): void;
+  levelStats(values: number, a: number, levels: number, stats: number): void;
+  demapGrey(
+    values: number,
+    a: number,
+    b: number,
+    noise: number,
+    levels: number,
+    spread: number,
+    rival: number,
+    fixed: number,
+    layer: number,
+    flip: number,
+    out: number,
+  ): void;
   rectify(
     img: number,
     w: number,

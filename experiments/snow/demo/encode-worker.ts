@@ -2,7 +2,7 @@ import { SnowEncoder } from '../src/encoder.ts';
 import { MARGIN } from '../src/layout.ts';
 
 export type EncodeRequest =
-  | { payload: Uint8Array; cols: number; rows: number; rate: number }
+  | { payload: Uint8Array; cols: number; rows: number; rate: number; depth: 1 | 2 }
   | { frame: number };
 /** A frame as RGBA pixels, one per module, white margin included. */
 export interface EncodedFrame {
@@ -28,7 +28,8 @@ self.onmessage = ({ data }: MessageEvent<EncodeRequest>) => {
   for (let y = 0; y < layout.height; y++) {
     const from = y * layout.width;
     const to = (y + MARGIN) * width + MARGIN;
-    for (let x = 0; x < layout.width; x++) if (!grid[from + x]) pixels[to + x] = 0xff000000;
+    for (let x = 0; x < layout.width; x++)
+      pixels[to + x] = 0xff000000 | (grid[from + x] * 0x010101);
   }
   const reply: EncodedFrame = {
     frame: data.frame,

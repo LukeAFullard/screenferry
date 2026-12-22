@@ -330,6 +330,86 @@ EXPORT void demap(const float *values, const float *a, const float *b, float noi
   }
 }
 
+// Four grey levels. Statistics of soft values around their nearest level, for a slot where one frame dominates:
+// stats[level] += {count, sum, sum of squares}, in units of the frame's amplitude.
+EXPORT void levelStats(const float *values, const float *a, const float *levels, float *stats) {
+  float inv[16];
+  for (int c = 0; c < 16; c++) inv[c] = a[c] > 0 ? 1 / a[c] : 0;
+  const float t0 = (levels[0] + levels[1]) / 2, t1 = (levels[1] + levels[2]) / 2, t2 = (levels[2] + levels[3]) / 2;
+  for (int i = 0; i < 4032; i++) {
+    if (inv[i & 15] == 0) continue;
+    const float v = values[i] * inv[i & 15];
+    float *s = stats + 3 * ((v > t0) + (v > t1) + (v > t2));
+    s[0] += 1;
+    s[1] += v;
+    s[2] += v * v;
+  }
+}
+
+// Like demap, for four levels and one of the two codewords sharing the slot (`layer`).
+// levels: where the four greys land, in units of the amplitude. spread: noise of each, relative to `noise`.
+// rival: level (0..3) of the other frame's modules, if decoded. fixed: +-1 bits of the other codeword, if decoded.
+EXPORT void demapGrey(const float *values, const float *a, const float *b, float noise, const float *levels,
+                      const float *spread, const signed char *rival, const signed char *fixed, int layer,
+                      const signed char *flip, i16 *out) {
+  int mixed = 0;
+  for (int c = 0; c < 16; c++) mixed |= b[c] > 0;
+  const v128_t lim = wasm_f32x4_splat(20), nlim = wasm_f32x4_splat(-20), scale = wasm_f32x4_splat(32);
+  const v128_t zero = wasm_f32x4_splat(0), never = wasm_f32x4_splat(1e6f);
+  v128_t g[4], bias[4], L[4];
+  for (int l = 0; l < 4; l++) {
+    g[l] = wasm_f32x4_splat(0.5f / (noise * spread[l]));
+    // Half the log of the variance: a wide level is less likely right at its centre.
+    float v = spread[l], ln = 0;
+    for (; v > 1.5f; v *= 0.5f) ln += 0.3466f;
+    for (; v < 0.75f; v *= 2) ln -= 0.3466f;
+    ln += 0.5f * (v - 1) - 0.25f * (v - 1) * (v - 1);
+    bias[l] = wasm_f32x4_splat(ln);
+    L[l] = wasm_f32x4_splat(levels[l]);
+  }
+  for (int i = 0; i < 4032; i += 8) {
+    v128_t half8[2];
+    for (int k = 0; k < 2; k++) {
+      const int j = i + k * 4, c = j & 15;
+      const v128_t va = wasm_v128_load(a + c), vb = wasm_v128_load(b + c);
+      v128_t s = wasm_v128_load(values + j), cost[4];
+      if (mixed && rival) {
+        const v128_t r = wasm_f32x4_make(levels[rival[j]], levels[rival[j + 1]], levels[rival[j + 2]], levels[rival[j + 3]]);
+        s = wasm_f32x4_sub(s, wasm_f32x4_mul(vb, r));
+      }
+      for (int l = 0; l < 4; l++) {
+        const v128_t d = wasm_f32x4_sub(s, wasm_f32x4_mul(va, L[l]));
+        v128_t e;
+        if (mixed && !rival) {
+          e = wasm_f32x4_abs(wasm_f32x4_sub(d, wasm_f32x4_mul(vb, L[0])));
+          for (int m = 1; m < 4; m++) e = wasm_f32x4_min(e, wasm_f32x4_abs(wasm_f32x4_sub(d, wasm_f32x4_mul(vb, L[m]))));
+        } else e = d;
+        cost[l] = wasm_f32x4_add(bias[l], wasm_f32x4_mul(g[l], wasm_f32x4_mul(e, e)));
+      }
+      // Lanes where this codeword has the light/dark bit; see isSwapped in encoder.ts.
+      const int odd = ((j >> 4) & 1) ^ layer;
+      const v128_t coarse = odd ? wasm_i32x4_make(0, -1, 0, -1) : wasm_i32x4_make(-1, 0, -1, 0);
+      if (fixed) {
+        // The other codeword's bit of each module is known; rule out the levels that contradict it.
+        const v128_t f = wasm_f32x4_make(fixed[j], fixed[j + 1], fixed[j + 2], fixed[j + 3]);
+        const v128_t p = wasm_v128_and(wasm_f32x4_gt(f, zero), never), n = wasm_v128_and(wasm_f32x4_lt(f, zero), never);
+        // coarse lanes: the known bit is inner/outer (+1 = outer). Other lanes: light/dark (+1 = light).
+        cost[0] = wasm_f32x4_add(cost[0], wasm_v128_bitselect(n, p, coarse));
+        cost[1] = wasm_f32x4_add(cost[1], p);
+        cost[2] = wasm_f32x4_add(cost[2], wasm_v128_bitselect(p, n, coarse));
+        cost[3] = wasm_f32x4_add(cost[3], n);
+      }
+      const v128_t light = wasm_f32x4_sub(wasm_f32x4_min(cost[0], cost[1]), wasm_f32x4_min(cost[2], cost[3]));
+      const v128_t outer = wasm_f32x4_sub(wasm_f32x4_min(cost[1], cost[2]), wasm_f32x4_min(cost[0], cost[3]));
+      v128_t l = wasm_v128_bitselect(light, outer, coarse);
+      l = wasm_f32x4_max(nlim, wasm_f32x4_min(lim, l));
+      half8[k] = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_mul(l, scale));
+    }
+    const v128_t f = wasm_i16x8_load8x8(flip + i);
+    wasm_v128_store(out + i, wasm_i16x8_mul(wasm_i16x8_narrow_i32x4(half8[0], half8[1]), f));
+  }
+}
+
 // ---- LDPC: layered normalized min-sum on 16-bit integers, 8 check rows at a time (Z = 168 = 21 x 8). ----
 #define Z 168
 #define COLS 24

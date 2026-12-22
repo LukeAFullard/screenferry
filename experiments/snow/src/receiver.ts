@@ -1,6 +1,6 @@
 import { crc32 } from './crc.ts';
 import { findQuads, trackQuad, type Finder, type View } from './detect.ts';
-import { CRC_BYTES } from './encoder.ts';
+import { CRC_BYTES, isSwapped } from './encoder.ts';
 import { GenerationPlan } from './erasure.ts';
 import { homography, solve, Warp } from './geometry.ts';
 import { decodeHeader, FRAME_MODULUS, HEADER_CODED_BITS, type FrameHeader } from './header.ts';
@@ -18,6 +18,7 @@ import {
   pilotBit,
   PILOTS_PER_CELL,
   scramble,
+  scrambleSigns,
   sequenceFor,
   type Layout,
 } from './layout.ts';
@@ -106,6 +107,8 @@ interface Lock {
   seen: boolean[];
   grid: Grid;
   bend: Float64Array;
+  /** Just found: the bend is only a first guess. */
+  fresh?: boolean;
 }
 
 /** Turns camera images into verified pieces of the file. Feed captures in order. */
@@ -121,8 +124,23 @@ export class SnowReceiver {
   private readonly target: number;
   private readonly llr: number;
   /** Per-slot working buffers. */
-  private readonly slot: Record<'origins' | 'order' | 'values' | 'amp' | 'rival' | 'flip', number>;
-  private readonly mask = new Uint8Array(N);
+  private readonly slot: Record<
+    | 'origins'
+    | 'order'
+    | 'values'
+    | 'amp'
+    | 'rival'
+    | 'flip'
+    | 'fixed'
+    | 'levels'
+    | 'spread'
+    | 'stats',
+    number
+  >;
+  /** Where the four greys land after this camera's tone curve, and how noisy each is. */
+  private grey: { levels: number[]; spread: number[] } | undefined;
+  /** Equalized pilots of the current capture, by pilot number. */
+  private atPilots = new Float32Array(0);
   private readonly grids = new Map<number, Grid>();
   private lock: Lock | undefined;
   private wholeImage = true;
@@ -146,6 +164,7 @@ export class SnowReceiver {
     patches?: number;
     strength?: number[];
     scores?: number[];
+    grey?: { levels: number[]; noise: number[] };
   } = {};
 
   constructor(opts: ReceiverOptions = {}) {
@@ -170,6 +189,10 @@ export class SnowReceiver {
       amp: k.alloc(5 * CELLS_PER_SLOT * 4),
       rival: k.alloc(N),
       flip: k.alloc(N),
+      fixed: k.alloc(N),
+      levels: k.alloc(16),
+      spread: k.alloc(16),
+      stats: k.alloc(48),
     };
     k.u8(this.slot.order, CELL_DATA.length).set(CELL_DATA);
     RATES.forEach((_, r) => k.codeFor(r));
@@ -232,7 +255,7 @@ export class SnowReceiver {
     clock('header');
     if (!frames) {
       // One unreadable capture (a blink, a smear) is no reason to start over; several are.
-      if (wasLocked && ++this.misses <= 8) this.lock = { ...found, bend: warp.bend };
+      if (wasLocked && ++this.misses <= 8) this.lock = { ...found, bend: warp.bend, fresh: false };
       else this.lock = undefined;
       return report;
     }
@@ -249,6 +272,7 @@ export class SnowReceiver {
       ...found,
       quad,
       bend: found.seen.every(Boolean) ? warp.bend : (this.lock?.bend ?? warp.bend),
+      fresh: false,
     };
     report.locked = true;
     report.pitch = found.quad.reduce((s, f) => s + f.pitch, 0) / 4;
@@ -386,8 +410,20 @@ export class SnowReceiver {
     return null;
   }
 
-  /** Works out orientation and grid size by checking which hypothesis makes the pilots line up. */
+  /**
+   * Works out orientation and grid size by checking which hypothesis makes the
+   * pilots line up. If none does with a perfect lens, tries curved ones: a few
+   * per cent of distortion moves the edge of a wide picture by several modules.
+   */
   private identify(quad: Finder[]): Lock | null {
+    for (const lens of [0, 0.03, 0.055, -0.025]) {
+      const lock = this.identifyWith(quad, lens);
+      if (lock) return lock;
+    }
+    return null;
+  }
+
+  private identifyWith(quad: Finder[], lens: number): Lock | null {
     let best: { score: number; quad: Finder[]; cols: number; rows: number } | undefined;
     const length = (a: Finder, b: Finder): number =>
       (Math.hypot(a.x - b.x, a.y - b.y) / Math.sqrt(a.pitch * b.pitch) + 2 * FINDER_CENTER) / CELL;
@@ -403,7 +439,7 @@ export class SnowReceiver {
           rows <= Math.min(MAX_CELLS, r0 + dr);
           rows++
         ) {
-          const score = this.cornerScore(q, cols, rows);
+          const score = this.cornerScore(q, cols, rows, lens);
           this.debug.scores?.push(score);
           if (!best || score > best.score) best = { score, quad: q, cols, rows };
         }
@@ -414,8 +450,70 @@ export class SnowReceiver {
       quad: best.quad,
       seen: [true, true, true, true],
       grid: this.gridFor(best.cols, best.rows),
-      bend: new Float64Array(20),
+      bend: this.bendOf(best.quad, best.cols, best.rows, lens),
+      fresh: true,
     };
+  }
+
+  /** Module -> pixel map through a lens with radial distortion, pinned to the four rings. */
+  private lensMap(
+    quad: Finder[],
+    cols: number,
+    rows: number,
+    lens: number,
+  ): ((mx: number, my: number, out: Float64Array) => void) | null {
+    const cx = this.image.width / 2,
+      cy = this.image.height / 2;
+    const k = lens / (cx * cx + cy * cy);
+    const flat = quad.map((f) => {
+      const x = f.x - cx,
+        y = f.y - cy,
+        q = 1 + k * (x * x + y * y);
+      return { x: x * q, y: y * q };
+    });
+    const w = cols * CELL,
+      h = rows * CELL,
+      c = FINDER_CENTER;
+    const H = homography(
+      [
+        [c, c],
+        [w - c, c],
+        [w - c, h - c],
+        [c, h - c],
+      ],
+      flat,
+    );
+    if (!H) return null;
+    return (mx, my, out) => {
+      const z = 1 / (H[6] * mx + H[7] * my + H[8]);
+      const u = (H[0] * mx + H[1] * my + H[2]) * z,
+        v = (H[3] * mx + H[4] * my + H[5]) * z;
+      let q = 1;
+      if (k !== 0) for (let i = 0; i < 4; i++) q = 1 / (1 + k * q * q * (u * u + v * v));
+      out[0] = u * q + cx;
+      out[1] = v * q + cy;
+    };
+  }
+
+  /** The same distortion as a correction on top of the plain homography. */
+  private bendOf(quad: Finder[], cols: number, rows: number, lens: number): Float64Array {
+    const warp = this.warpFor(quad, cols, rows)!;
+    const curved = lens !== 0 && this.lensMap(quad, cols, rows, lens);
+    if (!curved) return warp.bend;
+    const points: number[][] = [];
+    const a = new Float64Array(2),
+      b = new Float64Array(2);
+    for (let i = 0; i <= 8; i++) {
+      for (let j = 0; j <= 8; j++) {
+        const mx = (i / 8) * warp.width,
+          my = (j / 8) * warp.height;
+        warp.map(mx, my, a);
+        curved(mx, my, b);
+        points.push([mx, my, b[0] - a[0], b[1] - a[1], 1]);
+      }
+    }
+    warp.fit(points, 1e-6);
+    return warp.bend;
   }
 
   private warpFor(quad: Finder[], cols: number, rows: number, bend?: Float64Array): Warp | null {
@@ -434,9 +532,9 @@ export class SnowReceiver {
     return H && new Warp(H, w, h, bend);
   }
 
-  private cornerScore(quad: Finder[], cols: number, rows: number): number {
-    const warp = this.warpFor(quad, cols, rows);
-    if (!warp) return 0;
+  private cornerScore(quad: Finder[], cols: number, rows: number, lens: number): number {
+    const map = this.lensMap(quad, cols, rows, lens);
+    if (!map) return 0;
     const { width: w, height: h } = this.image;
     const lin = this.k.i16(this.image.lin, w * h);
     const xy = new Float64Array(2);
@@ -453,11 +551,7 @@ export class SnowReceiver {
           const cx = right ? cols - 1 - a : a,
             cy = bottom ? rows - 1 - b : b;
           for (let p = 0; p < PILOTS_PER_CELL; p++) {
-            warp.map(
-              cx * CELL + PILOT_OFFSETS[p][0] + 0.5,
-              cy * CELL + PILOT_OFFSETS[p][1] + 0.5,
-              xy,
-            );
+            map(cx * CELL + PILOT_OFFSETS[p][0] + 0.5, cy * CELL + PILOT_OFFSETS[p][1] + 0.5, xy);
             const x = Math.round(xy[0] - 0.5),
               y = Math.round(xy[1] - 0.5);
             if (x < 0 || y < 0 || x >= w || y >= h) return 0;
@@ -475,6 +569,8 @@ export class SnowReceiver {
         );
       }
       total += Math.max(...corr) / values.length;
+      // Chance alone gives about 0.2 per corner: do not finish hopeless cases.
+      if (corner === 1 && total < 0.6) return total;
     }
     return total;
   }
@@ -488,7 +584,7 @@ export class SnowReceiver {
     const { width: w, height: h } = this.image;
     const { k } = this;
     const warp = this.warpFor(lock.quad, layout.cols, layout.rows, lock.bend.slice())!;
-    const fresh = lock.bend.every((x) => x === 0);
+    const { fresh } = lock;
     const B = 4;
     const xy = new Float64Array(2),
       ex = new Float64Array(2),
@@ -804,6 +900,7 @@ export class SnowReceiver {
     const v = k.f32(this.target, n);
     const out = new Float32Array(which.length);
     for (let i = 0; i < n; i++) out[which[i]] = v[i];
+    this.atPilots = out;
     return out;
   }
 
@@ -870,6 +967,7 @@ export class SnowReceiver {
         this.reset();
         this.plan = new GenerationPlan(h.symbols);
       }
+      if (h.depth !== this.header?.depth) this.known.clear();
       this.header = h;
       frames[p] = h.frame;
       anchor = p;
@@ -910,8 +1008,10 @@ export class SnowReceiver {
     const amp = [0, 1, 2, 3].map((p) =>
       k.f32(this.slot.amp + p * CELLS_PER_SLOT * 4, CELLS_PER_SLOT),
     );
+    const depth = this.header!.depth;
     let noiseSum = 0,
       signalSum = 0;
+    if (depth === 2) this.learnGreys(grid, amplitude);
     for (let slot = grid.firstSlot; slot < grid.lastSlot; slot++) {
       let signal = 0;
       const strength = [0, 0, 0, 0];
@@ -932,17 +1032,35 @@ export class SnowReceiver {
         this.slot.order,
         this.slot.values,
       );
-      const noise = Math.max(0.004, power - signal);
+      const noise =
+        depth === 1 ? Math.max(0.004, power - signal) : this.pilotNoise(grid, amplitude, slot);
       noiseSum += noise;
       signalSum += signal;
 
       const present = [0, 1, 2, 3]
-        .filter((p) => frames[p] >= 0 && strength[p] > 0.05)
+        .filter((p) => frames[p] >= 0 && strength[p] > (depth === 1 ? 0.05 : 0.2))
         .sort((a, b) => strength[b] - strength[a]);
       if (present.length === 0) continue;
       const [p, q] = present;
-      const read = (wanted: number, other: number): boolean =>
-        this.readBlock(slot, layout.slots, strength[wanted], noise, wanted, other, frames, report);
+      const read = (wanted: number, other: number): boolean => {
+        const one = (layer: number): boolean =>
+          this.readBlock(
+            slot,
+            layer,
+            layout.slots,
+            strength[wanted],
+            noise,
+            wanted,
+            other,
+            frames,
+            report,
+          );
+        if (depth === 1) return one(0);
+        const a = one(0);
+        const b = one(1);
+        // Either codeword, once known, makes the other one easier.
+        return b && !a ? one(0) : a && b;
+      };
       if (!unmix || q === undefined) {
         read(p, -1);
         continue;
@@ -955,8 +1073,72 @@ export class SnowReceiver {
   }
 
   /** Attempts one codeword: frame phase `p` in a slot, with phase `other` possibly bleeding through. */
+  /** Noise at the pilots of a slot: what is left after all visible frames are accounted for. */
+  private pilotNoise(grid: Grid, amplitude: Float32Array, slot: number): number {
+    const { layout, pilots } = grid;
+    const cells = layout.cols * layout.rows;
+    let sum = 0;
+    for (let c = 0; c < CELLS_PER_SLOT; c++) {
+      const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];
+      for (let i = cell * 4; i < cell * 4 + 4; i++) {
+        let v = this.atPilots[i];
+        for (let p = 0; p < PHASES; p++) v -= amplitude[p * cells + cell] * pilots[p][i];
+        sum += v * v;
+      }
+    }
+    return Math.max(0.002, sum / (CELLS_PER_SLOT * PILOTS_PER_CELL));
+  }
+
+  /** Finds where the four greys land, from the slots in which only one frame is visible. */
+  private learnGreys(grid: Grid, amplitude: Float32Array): void {
+    const { k } = this;
+    const { layout, pw } = grid;
+    const cells = layout.cols * layout.rows;
+    const origins = k.i32(this.slot.origins, CELLS_PER_SLOT);
+    const amp = k.f32(this.slot.amp, CELLS_PER_SLOT);
+    const levels = k.f32(this.slot.levels, 4);
+    const spread = k.f32(this.slot.spread, 4);
+    const stats = k.f32(this.slot.stats, 12);
+    let now = this.grey ?? { levels: [-1, -1 / 3, 1 / 3, 1], spread: [1, 1, 1, 1] };
+    for (let round = this.grey ? 1 : 0; round < 3; round++) {
+      levels.set(now.levels);
+      stats.fill(0);
+      let used = 0;
+      for (let slot = grid.firstSlot; slot < grid.lastSlot && used < 12; slot++) {
+        let clean = true;
+        for (let c = 0; c < CELLS_PER_SLOT; c++) {
+          const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];
+          const a = [0, 1, 2, 3].map((p) => amplitude[p * cells + cell]).sort((x, y) => y - x);
+          if (a[0] < 0.6 || a[1] > 0) clean = false;
+          origins[c] = this.origin(grid, cell);
+          amp[c] = a[0];
+        }
+        if (!clean) continue;
+        used++;
+        k.fn.gather(grid.soft, pw, this.slot.origins, this.slot.order, this.slot.values);
+        k.fn.levelStats(this.slot.values, this.slot.amp, this.slot.levels, this.slot.stats);
+      }
+      if (used === 0) break;
+      const mean = [0, 1, 2, 3].map((l) => stats[l * 3 + 1] / Math.max(1, stats[l * 3]));
+      const variance = mean.map((m, l) =>
+        Math.max(1e-4, stats[l * 3 + 2] / Math.max(1, stats[l * 3]) - m * m),
+      );
+      // The pilots are the two outer levels, so noise is quoted relative to those.
+      const outer = (variance[0] + variance[3]) / 2;
+      now = {
+        levels: mean,
+        spread: variance.map((v) => Math.min(4, Math.max(0.25, v / outer))),
+      };
+      this.grey = now;
+      this.debug.grey = { levels: mean, noise: variance };
+    }
+    levels.set(now.levels);
+    spread.set(now.spread);
+  }
+
   private readBlock(
     slot: number,
+    layer: number,
     slots: number,
     strength: number,
     noise: number,
@@ -968,28 +1150,42 @@ export class SnowReceiver {
     const { k } = this;
     const header = this.header!;
     const frame = frames[p];
-    if (this.known.get(frame)?.has(slot)) return true;
-    const { generation, id } = this.plan!.locate(sequenceFor(frame, slot, slots));
+    const { depth } = header;
+    const block = slot + layer * slots;
+    if (this.known.get(frame)?.has(block)) return true;
+    const { generation, id } = this.plan!.locate(sequenceFor(frame, block, slots * depth));
     const key = generation * 256 + id;
     if (this.done.has(key)) return false;
 
-    const mask = this.mask.fill(0);
-    scramble(mask, frame, slot);
     const flip = k.i8(this.slot.flip, N);
-    for (let i = 0; i < N; i++) flip[i] = 1 - 2 * mask[i];
-    const rival = other >= 0 ? this.known.get(frames[other])?.get(slot) : undefined;
+    scrambleSigns(flip, frame, block);
+    const rival = other >= 0 ? this.modulesOf(frames[other], slot, slots, depth) : undefined;
     if (rival) k.i8(this.slot.rival, N).set(rival);
     const row = CELLS_PER_SLOT * 4;
-    // White (+1) is a 0 bit, before scrambling. Row 4 of the amplitude table is all zeros: "no other frame".
-    k.fn.demap(
-      this.slot.values,
-      this.slot.amp + p * row,
-      this.slot.amp + (other >= 0 ? other : 4) * row,
-      noise,
-      rival ? this.slot.rival : 0,
-      this.slot.flip,
-      this.llr,
-    );
+    // Row 4 of the amplitude table is all zeros: "no other frame".
+    const wanted = this.slot.amp + p * row;
+    const behind = this.slot.amp + (other >= 0 ? other : 4) * row;
+    const rivalAt = rival ? this.slot.rival : 0;
+    if (depth === 1) {
+      // White (+1) is a 0 bit, before scrambling.
+      k.fn.demap(this.slot.values, wanted, behind, noise, rivalAt, this.slot.flip, this.llr);
+    } else {
+      const partner = this.known.get(frame)?.get(slot + (1 - layer) * slots);
+      if (partner) k.i8(this.slot.fixed, N).set(partner);
+      k.fn.demapGrey(
+        this.slot.values,
+        wanted,
+        behind,
+        noise,
+        this.slot.levels,
+        this.slot.spread,
+        rivalAt,
+        partner ? this.slot.fixed : 0,
+        layer,
+        this.slot.flip,
+        this.llr,
+      );
+    }
     const llr = k.i16(this.llr, N);
     const { combine } = this.opts;
     const fresh = combine ? llr.slice() : undefined;
@@ -1024,8 +1220,29 @@ export class SnowReceiver {
     for (let i = 0; i < N; i++) shown[i] = llr[i] < 0 ? -flip[i] : flip[i];
     let bySlot = this.known.get(frame);
     if (!bySlot) this.known.set(frame, (bySlot = new Map()));
-    bySlot.set(slot, shown);
+    bySlot.set(block, shown);
     return true;
+  }
+
+  /** What a decoded slot of a frame looks like: +-1 per module, or levels 0..3 in grey mode. */
+  private modulesOf(
+    frame: number,
+    slot: number,
+    slots: number,
+    depth: number,
+  ): Int8Array | undefined {
+    const blocks = this.known.get(frame);
+    const a = blocks?.get(slot);
+    if (depth === 1 || !a) return a;
+    const b = blocks!.get(slot + slots);
+    if (!b) return undefined;
+    const levels = new Int8Array(N);
+    for (let i = 0; i < N; i++) {
+      const light = isSwapped(i) ? b[i] : a[i];
+      const outer = isSwapped(i) ? a[i] : b[i];
+      levels[i] = light > 0 ? (outer > 0 ? 3 : 2) : outer > 0 ? 0 : 1;
+    }
+    return levels;
   }
 
   private accept(

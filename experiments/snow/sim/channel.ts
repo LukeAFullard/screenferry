@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { xorshift32 } from '../src/prng.ts';
 
 export interface Picture {
-  /** 0 = black, 1 = white, row-major modules. */
+  /** 8-bit greys, row-major modules. */
   grid: Uint8Array;
   width: number;
   height: number;
@@ -61,6 +61,11 @@ export interface ChannelOptions {
   shotNoise: number;
   readNoise: number;
   sharpen: number;
+  /** Display transfer curve, and black level relative to white. */
+  displayGamma: number;
+  black: number;
+  /** Strength of the camera's S-shaped contrast curve on top of sRGB. */
+  contrast: number;
   /** Strength of the visible display pixel grid, and its pitch in modules. */
   pixelGrid: number;
   pixelsPerModule: number;
@@ -98,6 +103,9 @@ export const TYPICAL: ChannelOptions = {
   shotNoise: 0.015,
   readNoise: 0.005,
   sharpen: 0.4,
+  displayGamma: 2.2,
+  black: 0.004,
+  contrast: 0.06,
   pixelGrid: 0.1,
   pixelsPerModule: 3,
   oversample: 2,
@@ -339,7 +347,7 @@ export class Channel {
       pic.margin,
       mh,
       256 * o.pixelsPerModule,
-      0.004,
+      o.black,
     ]);
     new Int32Array(params.buffer).set([W, H, S, pic.width, pic.height, lines, BINS], 19);
     const tail = new Float32Array(28);
@@ -357,6 +365,12 @@ export class Channel {
       K.put(from),
       K.put(to),
       K.put(ripple),
+      K.put(
+        Float32Array.from(
+          { length: 256 },
+          (_, v) => o.black + (1 - o.black) * (v / 255) ** o.displayGamma,
+        ),
+      ),
       lightAt,
     );
 
@@ -392,7 +406,7 @@ export class Channel {
     for (let i = 0; i <= 4096; i++) {
       const v = (i / 4096) * 1.5;
       const e = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
-      const curve = e - 0.06 * Math.sin(6.283185307 * Math.min(1, e));
+      const curve = e - o.contrast * Math.sin(6.283185307 * Math.min(1, e));
       lut[i] = Math.max(0, Math.min(255, Math.round(255 * curve)));
     }
     const data = new Uint8Array(W * H);

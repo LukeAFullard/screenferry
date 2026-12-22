@@ -130,11 +130,19 @@ export function sequenceFor(frame: number, slot: number, slots: number): number 
   return frame * slots + ((slot + frame * stride) % slots);
 }
 
-/** 32 scrambling bits at a time for a slot, so equal data never looks equal on screen. */
+/** Scrambles the bits of a block, so that equal data never looks equal on screen. */
 export function scramble(bits: Uint8Array, frame: number, slot: number, n = bits.length): void {
   let word = 0;
   for (let i = 0; i < n; i++) {
     if ((i & 31) === 0) word = hash32(frame, slot, i >> 5);
     bits[i] ^= (word >>> (i & 31)) & 1;
+  }
+}
+
+/** The same scrambling as signs: -1 where a bit is inverted, else 1. */
+export function scrambleSigns(out: Int8Array, frame: number, slot: number): void {
+  for (let i = 0; i < out.length; i += 32) {
+    const word = hash32(frame, slot, i >> 5);
+    for (let j = 0; j < 32; j++) out[i + j] = 1 - 2 * ((word >>> j) & 1);
   }
 }

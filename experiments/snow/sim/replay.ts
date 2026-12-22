@@ -40,7 +40,7 @@ for (let k = 0; k < meta.captures; k++) {
     : [];
   if (!opt.quiet)
     console.log(
-      `#${k} locked ${r.locked} frames ${r.frames} decoded ${r.decoded}/${r.tried} (unmixed ${r.unmixed}, combined ${r.combined}) snr ${r.snr.toFixed(1)}dB pitch ${r.pitch.toFixed(2)} warp err px ${err} patches ${rx.debug.patches} header strength ${rx.debug.strength?.map((x) => x.toFixed(1))}`,
+      `#${k} locked ${r.locked} frames ${r.frames} decoded ${r.decoded}/${r.tried} (unmixed ${r.unmixed}, combined ${r.combined}) snr ${r.snr.toFixed(1)}dB pitch ${r.pitch.toFixed(2)} warp err px ${err} patches ${rx.debug.patches} header strength ${rx.debug.strength?.map((x) => x.toFixed(1))}${rx.debug.grey ? ` greys ${rx.debug.grey.levels.map((x) => x.toFixed(2))} noise ${rx.debug.grey.noise.map((x) => (10 * Math.log10(1 / x)).toFixed(1))}` : ''}`,
     );
 }
 const seconds = meta.captures / meta.cameraFps;

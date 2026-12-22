@@ -47,10 +47,11 @@ function sendFile(job: string): string {
     equalize = true,
     unmix = true,
     combine = true,
+    depth = 1,
     ...rest
   } = overrides(extra);
   const file = random(Number(bytes));
-  const encoder = new SnowEncoder(file, { cols, rows, rate: +rate });
+  const encoder = new SnowEncoder(file, { cols, rows, rate: +rate, depth: depth as 1 | 2 });
   const { width, height } = encoder.layout;
   const channel = new Channel({ ...PRESETS[preset], ...rest, displayFps: +fps });
   const picture = memo((n) => ({ grid: encoder.frame(n), width, height, margin: MARGIN }));
@@ -78,7 +79,7 @@ function sendFile(job: string): string {
   }
   const seconds = k / channel.o.cameraFps;
   const extraSymbols = (100 * (fresh / encoder.symbols - 1)).toFixed(1);
-  const perCapture = ((100 * fresh) / (k * encoder.layout.slots)).toFixed(0);
+  const perCapture = ((100 * fresh) / (k * encoder.layout.slots * encoder.depth)).toFixed(0);
   const px = `${channel.pixelsPerModule.toFixed(2)} px/module`;
   if (!assembler.complete)
     return `${job.padEnd(58)} ${px}  INCOMPLETE after ${seconds.toFixed(1)} s (${(100 * assembler.progress).toFixed(0)}%)`;
@@ -122,7 +123,7 @@ async function run(job: string): Promise<string> {
         { ecc: 'L', maskPattern: 0, border: 0, minVersion: +version, maxVersion: 40 } as never,
       );
       return {
-        grid: Uint8Array.from(q.data.flat(), (d) => (d ? 0 : 1)),
+        grid: Uint8Array.from(q.data.flat(), (d) => (d ? 0 : 255)),
         width: q.size,
         height: q.size,
         margin: 4,
@@ -152,8 +153,20 @@ async function run(job: string): Promise<string> {
   } else {
     const [size, rate, fps, extra] = f;
     const [cols, rows] = size.split('x').map(Number);
-    const { equalize = true, unmix = true, combine = true, parts = 1, ...rest } = overrides(extra);
-    const encoder = new SnowEncoder(random(3_000_000), { cols, rows, rate: +rate });
+    const {
+      equalize = true,
+      unmix = true,
+      combine = true,
+      parts = 1,
+      depth = 1,
+      ...rest
+    } = overrides(extra);
+    const encoder = new SnowEncoder(random(3_000_000), {
+      cols,
+      rows,
+      rate: +rate,
+      depth: depth as 1 | 2,
+    });
     const { width, height } = encoder.layout;
     channel = new Channel({ ...base, ...rest, displayFps: +fps });
     const picture = memo((n) => ({ grid: encoder.frame(n), width, height, margin: MARGIN }));
@@ -183,7 +196,7 @@ async function run(job: string): Promise<string> {
         if (!seen.has(id)) bytes += s.data.length;
         seen.add(id);
       }
-      possible += encoder.layout.slots;
+      possible += encoder.layout.slots * encoder.depth;
     }
     full = seen.size / possible;
   }

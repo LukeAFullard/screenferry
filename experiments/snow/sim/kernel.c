@@ -14,7 +14,8 @@ typedef struct {
 } Params;
 
 EXPORT void sense(const Params *p, const unsigned char *grids, const float *weights, const unsigned char *from,
-                  const unsigned char *to, const float *ripple, float *light) {
+                  const unsigned char *to, const float *ripple, const float *shine,
+                  float *light) {
   const int w2 = p->W * p->S, h2 = p->H * p->S, stride = p->pw * p->ph;
   const float *I = p->inv;
   const float invS = 1.0f / p->S, hw = p->W * 0.5f, hh = p->H * 0.5f, lk = p->lens / p->half2;
@@ -39,7 +40,7 @@ EXPORT void sense(const Params *p, const unsigned char *grids, const float *weig
         const int wi = (int)line * p->bins + bin;
         const float *wt = weights + wi * p->frames;
         float value = 0;
-        for (int i = from[wi]; i < to[wi]; i++) value += grids[i * stride + m] ? wt[i] : wt[i] * p->black;
+        for (int i = from[wi]; i < to[wi]; i++) value += wt[i] * shine[grids[i * stride + m]];
         out[x] = value * (1 + ripple[(int)(p->ripplePitch * mx) & 255] + ripple[(int)(p->ripplePitch * my) & 255]);
       } else if (mx >= -p->margin && my >= -p->margin && mx < p->pw + p->margin && my < p->ph + p->margin) {
         out[x] = 1;

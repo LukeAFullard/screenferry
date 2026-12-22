@@ -10,17 +10,19 @@ import { crc32 } from './crc.ts';
 export interface FrameHeader {
   /** Low 10 bits of a hash of the file: tells two transfers apart. */
   transferId: number;
-  /** Frame counter, modulo 2^18. */
+  /** Frame counter, modulo 2^17. */
   frame: number;
   /** Number of source symbols in the transfer, 1..2^18-1. */
   symbols: number;
   /** Index into `RATES`. */
   rate: number;
+  /** Data bits per module: 1 = black and white, 2 = four grey levels. */
+  depth: number;
 }
 
 export const HEADER_BITS = 64;
 export const HEADER_CODED_BITS = 256;
-export const FRAME_MODULUS = 1 << 18;
+export const FRAME_MODULUS = 1 << 17;
 
 const POLYS = [0o133, 0o171, 0o145, 0o165];
 const STATES = 64;
@@ -49,9 +51,10 @@ function pack(h: FrameHeader): Uint8Array {
     for (let i = n - 1; i >= 0; i--) bits[at++] = (value >>> i) & 1;
   };
   put(h.transferId, 10);
-  put(h.frame, 18);
+  put(h.frame, 17);
   put(h.symbols, 18);
   put(h.rate, 2);
+  put(h.depth - 1, 1);
   put(checksum(bits), 16);
   return bits;
 }
@@ -113,6 +116,12 @@ export function decodeHeader(llr: Float32Array): FrameHeader | null {
     for (let i = 0; i < n; i++) v = v * 2 + bits[at++];
     return v;
   };
-  const h = { transferId: get(10), frame: get(18), symbols: get(18), rate: get(2) };
+  const h = {
+    transferId: get(10),
+    frame: get(17),
+    symbols: get(18),
+    rate: get(2),
+    depth: get(1) + 1,
+  };
   return get(16) === checksum(bits) && h.symbols > 0 ? h : null;
 }

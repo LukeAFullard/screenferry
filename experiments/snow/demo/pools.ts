@@ -17,7 +17,7 @@ export class FrameQueue {
 
   constructor(
     payload: Uint8Array,
-    opts: { cols: number; rows: number; rate: number },
+    opts: { cols: number; rows: number; rate: number; depth: 1 | 2 },
     onError: (message: string) => void,
   ) {
     const count = Math.max(1, Math.min(3, cores - 1));

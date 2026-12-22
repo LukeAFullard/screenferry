@@ -40,34 +40,53 @@ for (const t of tabs)
 
 // ---------------------------------------------------------------- send
 
-/** Cells on the short side, and code rate. */
-const DENSITIES = [
-  { name: 'Sturdy', cells: 14, rate: 1, note: 'Old webcams, shaky hands' },
-  { name: 'Balanced', cells: 20, rate: 3, note: 'Start here' },
-  { name: 'Fast', cells: 27, rate: 3, note: 'Good phone, held close' },
-  { name: 'Finest', cells: 33, rate: 3, note: 'Sharp camera on a stand' },
+/** Cells on the short side of the picture. */
+const SIZES = [
+  { name: 'Large', value: 14, note: 'Webcams, shaky hands' },
+  { name: 'Medium', value: 20, note: 'Start here' },
+  { name: 'Small', value: 27, note: 'Phone held close' },
+  { name: 'Tiny', value: 33, note: 'Sharp camera on a stand' },
 ];
-$('density').innerHTML = DENSITIES.map(
-  (d, i) =>
-    `<label><input type="radio" name="density" value="${i}" ${i === 1 ? 'checked' : ''}/><b>${d.name}</b><span>${d.note}</span></label>`,
-).join('');
+const SHADES = [
+  { name: 'Black and white', value: 1, note: 'Start here' },
+  { name: 'Four greys', value: 2, note: 'Twice the data, needs a clean view' },
+];
+function choices(id: string, list: typeof SIZES, first: number): void {
+  $(id).innerHTML = list
+    .map(
+      (c, i) =>
+        `<label><input type="radio" name="${id}" value="${c.value}" ${i === first ? 'checked' : ''}/><b>${c.name}</b><span>${c.note}</span></label>`,
+    )
+    .join('');
+}
+const picked = (id: string): number =>
+  +document.querySelector<HTMLInputElement>(`[name=${id}]:checked`)!.value;
+choices('density', SIZES, 1);
+choices('depth', SHADES, 0);
 
 let chosen: File | undefined;
 
-function sendSettings(): Fit & { rate: number; fps: number; bytesPerSecond: number } {
-  const picked = document.querySelector<HTMLInputElement>('[name=density]:checked')!;
-  const { cells, rate } = DENSITIES[+picked.value];
-  const dpr = devicePixelRatio;
-  const fit = fitScreen(Math.round(screen.width * dpr), Math.round(screen.height * dpr), cells);
-  const fps = +$<HTMLSelectElement>('fps').value;
-  return { ...fit, rate, fps, bytesPerSecond: speed(fit, rate, fps) };
+interface Look {
+  cells: number;
+  depth: 1 | 2;
+  rate: number;
+  fps: number;
 }
-const speed = (fit: Fit, rate: number, fps: number): number =>
-  layoutFor(fit.cols, fit.rows).slots * symbolBytes(new Ldpc(rate)) * fps;
+function look(): Look {
+  const cells = picked('density');
+  const depth = picked('depth') as 1 | 2;
+  // The sturdiest look also spends more on error correction.
+  const rate = cells < 16 && depth === 1 ? 1 : 3;
+  return { cells, depth, rate, fps: +$<HTMLSelectElement>('fps').value };
+}
+const bytesPerSecond = (fit: Fit, { rate, depth, fps }: Look): number =>
+  layoutFor(fit.cols, fit.rows).slots * symbolBytes(new Ldpc(rate)) * depth * fps;
 
 function describe(): void {
-  const s = sendSettings();
-  $('plan').textContent = `Sends up to ${kb(s.bytesPerSecond)} a second if every block is read.`;
+  const l = look();
+  const dpr = devicePixelRatio;
+  const fit = fitScreen(Math.round(screen.width * dpr), Math.round(screen.height * dpr), l.cells);
+  $('plan').textContent = `Sends ${kb(bytesPerSecond(fit, l))} a second if every block is read.`;
   $('chosen').textContent = chosen
     ? `${chosen.name}, ${kb(chosen.size)}`
     : 'No file chosen: a 1 MB test file will be sent.';
@@ -76,7 +95,7 @@ $<HTMLInputElement>('file').onchange = (e) => {
   chosen = (e.target as HTMLInputElement).files?.[0];
   describe();
 };
-$('density').onchange = $('fps').onchange = describe;
+$('density').onchange = $('depth').onchange = $('fps').onchange = describe;
 
 const sample = randomFile(1_000_000);
 
@@ -103,14 +122,13 @@ async function show(): Promise<void> {
     const payload = await packFile(chosen ?? sample);
     // Measure the space really available: browser bars may still be there.
     await nextPaint();
-    const { fps, rate } = sendSettings();
-    const picked = document.querySelector<HTMLInputElement>('[name=density]:checked')!;
+    const { cells, depth, rate, fps } = look();
     const dpr = devicePixelRatio;
     const w = Math.floor(stage.clientWidth * dpr);
     const h = Math.floor(stage.clientHeight * dpr);
-    const fit = fitScreen(w, h, DENSITIES[+picked.value].cells);
+    const fit = fitScreen(w, h, cells);
     let failure: string | undefined;
-    queue = new FrameQueue(payload, { ...fit, rate }, (m) => {
+    queue = new FrameQueue(payload, { ...fit, rate, depth }, (m) => {
       failure = m;
       stop();
     });
@@ -217,10 +235,13 @@ function advise(c: Capture): string {
   if (!c.locked) return 'Looking for the static. Fill the view with it, all four corners visible.';
   if (c.tried > 0 && c.decoded / c.tried < 0.3)
     return c.pitch < 2
-      ? 'Found it, but too small to read. Move closer, or pick a coarser detail.'
+      ? 'Found it, but too small to read. Move closer, or send larger dots.'
       : 'Found it, but the picture is soft. Hold still, or tap the screen to focus.';
   return 'Receiving.';
 }
+
+const fpsOf = (video: HTMLVideoElement): number =>
+  (video.srcObject as MediaStream | null)?.getVideoTracks()[0]?.getSettings().frameRate ?? 0;
 
 let scan: { stop(): void } | undefined;
 let received: File | undefined;
@@ -276,7 +297,10 @@ async function receive(): Promise<void> {
         'Pictures a second',
         `${(totals.captures / ((now - started) / 1000)).toFixed(0)}, ${dropped} skipped`,
       ],
-      ['Camera', size ? `${size.width} × ${size.height}` : 'unknown'],
+      [
+        'Camera',
+        size ? `${size.width} × ${size.height}, ${Math.round(fpsOf(video))} fps` : 'unknown',
+      ],
       ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
       ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
       ['Work per picture', `${(totals.ms / totals.captures).toFixed(0)} ms`],
@@ -289,6 +313,12 @@ async function receive(): Promise<void> {
   try {
     await camera.start();
     $('view').hidden = false;
+    const [track] = (video.srcObject as MediaStream).getVideoTracks();
+    const ideal = +$<HTMLSelectElement>('speed').value;
+    // A faster camera catches more frames whole. Where it cannot, it stays as it is.
+    await track
+      ?.applyConstraints({ ...track.getConstraints(), frameRate: { ideal } })
+      .catch(() => {});
     while (on && !intake.assembler.complete) {
       let image: LumaImage | undefined = await camera.grabLumaFrame();
       if (!image) {
@@ -403,7 +433,11 @@ async function check(): Promise<void> {
   let failure: string | undefined;
   const fail = (m: string): void => void (failure = m);
   const file = randomFile(300_000);
-  const queue = new FrameQueue(await packFile(file), { cols: 40, rows: 24, rate: 3 }, fail);
+  const queue = new FrameQueue(
+    await packFile(file),
+    { cols: 40, rows: 24, rate: 3, depth: 1 },
+    fail,
+  );
   const intake = new Intake(fail);
   try {
     const shots: LumaImage[] = [];
@@ -465,7 +499,7 @@ $('run').onclick = () => void check();
   still.width = width;
   still.height = height;
   const pixels = new ImageData(width, height);
-  encoder.frame(0).forEach((v, i) => pixels.data.set([v * 255, v * 255, v * 255, 255], i * 4));
+  encoder.frame(0).forEach((v, i) => pixels.data.set([v, v, v, 255], i * 4));
   still.getContext('2d')!.putImageData(pixels, 0, 0);
 }
 describe();

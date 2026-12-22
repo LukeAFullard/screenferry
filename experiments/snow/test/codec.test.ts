@@ -11,7 +11,7 @@ const uniform = () => rnd() / 2 ** 32;
 const gauss = () => Math.sqrt(-2 * Math.log(1 - uniform())) * Math.cos(2 * Math.PI * uniform());
 
 describe('header', () => {
-  const h = { transferId: 777, frame: 200001, symbols: 25000, rate: 3 };
+  const h = { transferId: 777, frame: 100001, symbols: 25000, rate: 3, depth: 2 };
   it('survives noise as strong as the signal when copies are combined', () => {
     const coded = encodeHeader(h);
     let ok = 0;
@@ -99,6 +99,6 @@ describe('layout', () => {
   it('produces balanced frames, black and white in equal measure', () => {
     const f = new SnowEncoder(new Uint8Array(5000), { cols: 20, rows: 20 }).frame(3);
     const mean = f.reduce((a, b) => a + b, 0) / f.length;
-    expect(Math.abs(mean - 0.5)).toBeLessThan(0.02);
+    expect(Math.abs(mean / 255 - 0.5)).toBeLessThan(0.02);
   });
 });

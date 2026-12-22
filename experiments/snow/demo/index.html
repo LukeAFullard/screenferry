@@ -262,8 +262,12 @@
         </div>
         <p id="chosen" class="soft"></p>
         <fieldset>
-          <legend>Detail</legend>
+          <legend>Dot size</legend>
           <div class="choices" id="density"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Shades</legend>
+          <div class="choices" id="depth"></div>
         </fieldset>
         <div class="row">
           <label for="fps">Frames per second</label>
@@ -272,11 +276,12 @@
             <option>15</option>
             <option>20</option>
             <option selected>30</option>
+            <option>60</option>
           </select>
         </div>
         <p class="warning">
-          <b>Flicker warning.</b> This fills the screen with fast-changing black-and-white static. Do
-          not start it if you, or anyone who can see the screen, is sensitive to flashing light.
+          <b>Flicker warning.</b> This fills the screen with fast-changing black-and-white static.
+          Do not start it if you, or anyone who can see the screen, is sensitive to flashing light.
         </p>
         <button class="go" id="show">Show the static</button>
         <p class="soft" style="margin-top: 16px">
@@ -288,6 +293,11 @@
         <div class="row">
           <button class="go" id="camera">Start camera</button>
           <button class="go" id="save" hidden>Save file</button>
+          <label for="speed">Camera speed</label>
+          <select id="speed">
+            <option value="60" selected>60 fps if it can</option>
+            <option value="30">30 fps</option>
+          </select>
         </div>
         <p id="status" aria-live="polite">Hold this device so the static fills its view.</p>
         <div class="bar"><div id="progress"></div></div>

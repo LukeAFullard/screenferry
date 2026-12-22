@@ -13,7 +13,13 @@ export async function packFile(file: File): Promise<Uint8Array> {
   const packed = compress(bytes);
   const compressed = packed.length < bytes.length;
   return encodeEnvelope(
-    { filename: file.name, mimeType: file.type, size: bytes.length, sha256: await sha256Hex(bytes), compressed },
+    {
+      filename: file.name,
+      mimeType: file.type,
+      size: bytes.length,
+      sha256: await sha256Hex(bytes),
+      compressed,
+    },
     compressed ? packed : bytes,
   );
 }
