@@ -102,6 +102,7 @@ export class Ldpc {
   decode(llr: Float32Array, maxIterations = 12): number {
     const msg = this.messages.fill(0);
     const v = new Float32Array(COLS);
+    const before = new Float64Array(COLS);
     const idx = new Int32Array(COLS);
     for (let it = 1; it <= maxIterations; it++) {
       let bad = 0;
@@ -109,9 +110,9 @@ export class Ldpc {
         const d = cols.length;
         for (let r = 0; r < Z; r++) {
           const m = offset + r * d;
-          let min1 = 1e30;
-          let min2 = 1e30;
-          let at = 0;
+          // Each message is the smallest size among the *other* values in its
+          // check: a running minimum from the left meets one from the right.
+          let run = 1e30;
           let sign = 0;
           let hard = 0;
           for (let e = 0; e < d; e++) {
@@ -123,19 +124,15 @@ export class Ldpc {
             if (post < 0) hard ^= 1;
             const x = post - msg[m + e];
             v[e] = x;
-            const a = x < 0 ? -x : x;
             if (x < 0) sign ^= 1;
-            if (a < min1) {
-              min2 = min1;
-              min1 = a;
-              at = e;
-            } else if (a < min2) min2 = a;
+            before[e] = run;
+            run = Math.min(run, Math.abs(x));
           }
           bad |= hard;
-          min1 *= NORMALIZATION;
-          min2 *= NORMALIZATION;
-          for (let e = 0; e < d; e++) {
-            const mag = e === at ? min2 : min1;
+          run = 1e30;
+          for (let e = d - 1; e >= 0; e--) {
+            const mag = Math.min(before[e], run) * NORMALIZATION;
+            run = Math.min(run, Math.abs(v[e]));
             const neg = sign ^ (v[e] < 0 ? 1 : 0);
             const u = neg ? -mag : mag;
             msg[m + e] = u;

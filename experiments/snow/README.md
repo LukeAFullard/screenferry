@@ -98,9 +98,13 @@ need HTTPS, `localhost`, or a page opened from disk.
   blocks or do not lock.
 - Files up to 109 MB at the default code rate. Nothing is encrypted: anyone who
   can film the screen can read the file.
-- **Patents have not been checked.** The separate ingredients (LDPC for
-  screen-camera links, separating overlapping frames, rolling-shutter handling)
-  appear in published research, so a check is due before this ships in anything.
+- **Patents have had a first look only,** by reading claims, not by a lawyer.
+  The LDPC decoder finds each message with running minimums from both ends of a
+  check, rather than searching for the two smallest values and choosing between
+  them. Keep it that way: the results are identical, and the other method is
+  the subject of US patents still in force. Separately, there are active US
+  patents on sending data as a sequence of on-screen codes in general, so get
+  proper advice before building a commercial product on this.
 
 ## Working on it
 

@@ -449,21 +449,22 @@ EXPORT int ldpcDecode(i16 *post, const int *code, int layers, int maxIterations)
       const int d = *c++;
       for (int e = 0; e < d; e++) rotate(post + c[e * 2] * Z, c[e * 2 + 1], v[e]);
       for (int i = 0; i < Z; i += 8) {
-        v128_t min1 = big, min2 = big, sign = zero;
+        // Each message is the smallest size among the *other* values in its check. A running minimum from the
+        // left (kept in `before`) meets one from the right, the forward-backward recursion of Hu et al. 2001.
+        v128_t before[COLS], run = big, sign = zero;
         for (int e = 0; e < d; e++) {
-          v128_t x = wasm_i16x8_sub_sat(wasm_v128_load(v[e] + i), wasm_v128_load(m + e * Z + i));
+          const v128_t x = wasm_i16x8_sub_sat(wasm_v128_load(v[e] + i), wasm_v128_load(m + e * Z + i));
           wasm_v128_store(v[e] + i, x);
-          const v128_t a = wasm_i16x8_abs(x);
           sign = wasm_v128_xor(sign, x);
-          min2 = wasm_i16x8_min(min2, wasm_i16x8_max(min1, a));
-          min1 = wasm_i16x8_min(min1, a);
+          before[e] = run;
+          run = wasm_i16x8_min(run, wasm_i16x8_abs(x));
         }
-        // x * 25 / 32 = 0.78 x
-        const v128_t k = wasm_i16x8_splat(25600);
-        const v128_t s1 = wasm_i16x8_q15mulr_sat(min1, k), s2 = wasm_i16x8_q15mulr_sat(min2, k);
-        for (int e = 0; e < d; e++) {
+        const v128_t k = wasm_i16x8_splat(25600);  // x * 25 / 32 = 0.78 x
+        run = big;
+        for (int e = d - 1; e >= 0; e--) {
           const v128_t x = wasm_v128_load(v[e] + i);
-          const v128_t mag = wasm_v128_bitselect(s2, s1, wasm_i16x8_eq(wasm_i16x8_abs(x), min1));
+          const v128_t mag = wasm_i16x8_q15mulr_sat(wasm_i16x8_min(before[e], run), k);
+          run = wasm_i16x8_min(run, wasm_i16x8_abs(x));
           const v128_t neg = wasm_i16x8_shr(wasm_v128_xor(sign, x), 15);
           const v128_t u = wasm_i16x8_sub(wasm_v128_xor(mag, neg), neg);
           wasm_v128_store(m + e * Z + i, u);
