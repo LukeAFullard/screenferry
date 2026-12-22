@@ -65,32 +65,81 @@ export class FrameQueue {
 }
 
 export type Capture = Omit<CaptureReport, 'frames'> & { ms: number };
+type Reading = CaptureReport & { ms: number };
 
-/** Splits each camera image between several workers, one horizontal band each. */
+/** What does the reading: the graphics chip, or the processor. */
+export type Chip = 'gpu' | 'cpu';
+
+/** The pool could not start at all. */
+export class Unavailable extends Error {}
+
+/** A graphics chip that says nothing for this long is not coming back. */
+const PATIENCE_MS = 5000;
+
+/**
+ * Reads camera images in the background. On the processor, several workers
+ * split each image into horizontal bands; the graphics chip takes it whole.
+ */
 export class DecodePool {
+  readonly chip: Chip;
   readonly size: number;
   /** Images handed out and not finished yet. */
   pending = 0;
   private readonly workers: Worker[];
-  private readonly jobs: { replies: DecodeReply[]; resolve: (c: Capture) => void }[] = [];
+  private readonly jobs: {
+    replies: Reading[];
+    resolve: (c: Capture) => void;
+    timer: ReturnType<typeof setTimeout> | undefined;
+  }[] = [];
+  private readonly onError: (message: string) => void;
+  private stopped = false;
 
-  constructor(onError: (message: string) => void) {
-    this.size = Math.max(1, Math.min(4, cores - 1));
+  private constructor(chip: Chip, onReady: () => void, onError: (message: string) => void) {
+    this.chip = chip;
+    this.onError = onError;
+    this.size = chip === 'gpu' ? 1 : Math.max(1, Math.min(4, cores - 1));
+    let ready = 0;
     this.workers = Array.from({ length: this.size }, (_, part) => {
       const worker = new DecodeWorker();
       let turn = 0;
-      worker.onmessage = ({ data }: MessageEvent<DecodeReply>) => this.collect(turn++, data);
-      worker.onerror = (e) => onError(e.message || 'The decoder could not start.');
-      worker.postMessage({ start: { part, parts: this.size } } satisfies DecodeRequest);
+      worker.onmessage = ({ data }: MessageEvent<DecodeReply>) => {
+        if ('failed' in data) this.fail(data.failed);
+        else if (!('ready' in data)) this.collect(turn++, data);
+        else if (++ready === this.size) onReady();
+      };
+      worker.onerror = (e) => this.fail(e.message || 'The decoder could not start.');
+      const start = chip === 'gpu' ? chip : { part, parts: this.size };
+      worker.postMessage({ start } satisfies DecodeRequest);
       return worker;
     });
   }
 
+  /** Resolves once it can take images. After that, `onError` hears of any trouble. */
+  static open(chip: Chip, onError: (message: string) => void): Promise<DecodePool> {
+    return new Promise((resolve, reject) => {
+      let open = false;
+      const pool: DecodePool = new DecodePool(
+        chip,
+        () => {
+          open = true;
+          resolve(pool);
+        },
+        (message) => (open ? onError(message) : reject(new Unavailable(message))),
+      );
+    });
+  }
+
+  /** Never rejects: if the pool fails, the images still in it come back unread. */
   read(image: LumaImage): Promise<Capture> {
     this.pending++;
     return new Promise((resolve) => {
-      this.jobs.push({ replies: [], resolve });
-      for (const w of this.workers) w.postMessage({ image } satisfies DecodeRequest);
+      const timer =
+        this.chip === 'gpu'
+          ? setTimeout(() => this.fail('The graphics chip stopped answering.'), PATIENCE_MS)
+          : undefined;
+      this.jobs.push({ replies: [], resolve, timer });
+      if (this.stopped) this.stop();
+      else for (const w of this.workers) w.postMessage({ image } satisfies DecodeRequest);
     });
   }
 
@@ -100,33 +149,50 @@ export class DecodePool {
   }
 
   stop(): void {
+    this.stopped = true;
     this.workers.forEach((w) => w.terminate());
+    this.pending = 0;
+    for (const { resolve, timer } of this.jobs.splice(0)) {
+      clearTimeout(timer);
+      resolve(combine([]));
+    }
+  }
+
+  private fail(message: string): void {
+    if (this.stopped) return;
+    this.stop();
+    this.onError(message);
   }
 
   private finished = 0;
-  private collect(turn: number, reply: DecodeReply): void {
+  private collect(turn: number, reply: Reading): void {
     const job = this.jobs[turn - this.finished];
+    if (!job) return;
     job.replies.push(reply);
     // Every worker answers in order, so jobs also finish in order.
     if (job.replies.length < this.size) return;
+    clearTimeout(job.timer);
     this.jobs.shift();
     this.finished++;
     this.pending--;
-    const sum = (f: (r: DecodeReply) => number): number =>
-      job.replies.reduce((s, r) => s + f(r), 0);
-    const locked = job.replies.filter((r) => r.locked);
-    const mean = (f: (r: DecodeReply) => number): number =>
-      locked.reduce((s, r) => s + f(r), 0) / Math.max(1, locked.length);
-    job.resolve({
-      locked: locked.length > 0,
-      tried: sum((r) => r.tried),
-      decoded: sum((r) => r.decoded),
-      unmixed: sum((r) => r.unmixed),
-      combined: sum((r) => r.combined),
-      symbols: job.replies.flatMap((r): SnowSymbol[] => r.symbols),
-      pitch: mean((r) => r.pitch),
-      snr: mean((r) => r.snr),
-      ms: Math.max(...job.replies.map((r) => r.ms)),
-    });
+    job.resolve(combine(job.replies));
   }
+}
+
+function combine(replies: Reading[]): Capture {
+  const sum = (f: (r: Reading) => number): number => replies.reduce((s, r) => s + f(r), 0);
+  const locked = replies.filter((r) => r.locked);
+  const mean = (f: (r: Reading) => number): number =>
+    locked.reduce((s, r) => s + f(r), 0) / Math.max(1, locked.length);
+  return {
+    locked: locked.length > 0,
+    tried: sum((r) => r.tried),
+    decoded: sum((r) => r.decoded),
+    unmixed: sum((r) => r.unmixed),
+    combined: sum((r) => r.combined),
+    symbols: replies.flatMap((r): SnowSymbol[] => r.symbols),
+    pitch: mean((r) => r.pitch),
+    snr: mean((r) => r.snr),
+    ms: Math.max(0, ...replies.map((r) => r.ms)),
+  };
 }

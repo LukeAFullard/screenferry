@@ -77,13 +77,34 @@ captures and takes longer. In desktop Chromium with a simulated webcam feed, on
 a 4-core cloud machine that kept up with 8 to 13 captures a second, the demo
 received at 230 to 430 KB/s.
 
+### On the graphics chip
+
+`src/gpu/` has a second receiver that does the heavy steps in WebGPU compute
+shaders: straightening the picture, the equalizer, unmixing overlapping frames,
+soft decisions and the LDPC decoder, one codeword per workgroup. The processor
+still finds the picture, trains the equalizer and reads the headers, from a
+small set of samples the chip hands back.
+
+| Processor time per capture, one core    | Processor only | With the graphics chip |
+| --------------------------------------- | -------------- | ---------------------- |
+| 1080p, 44 x 24 cells, black and white   | 53 ms          | 6 ms                   |
+| 1080p, 44 x 24 cells, grey              | 49 ms          | 7 ms                   |
+| 4K, 80 x 44 cells, grey                 | 180 ms         | 17 ms                  |
+
+**How long the chip itself takes is not known yet.** It was developed against
+Chromium's software WebGPU, which shows that the results are right, not how fast
+they come. On the simulated captures it reads the same blocks as the processor's
+receiver, give or take a few hopeless ones. The demo times both on the device at
+hand and uses the faster, and goes back to the processor if the chip fails.
+
 ## Try it
 
 `examples/snow.html` is a single self-contained page: send, receive, and a
 self-check that needs no camera. Open it on both devices. Cameras and checksums
 need HTTPS, `localhost`, or a page opened from disk.
 
-1. Receiving device: open **Check** and run it, to see whether it keeps up.
+1. Receiving device: open **Check** and run it, to see whether it keeps up, and
+   how the graphics chip compares with the processor.
 2. Sending device: keep the defaults, then **Show the static**.
 3. Receiving device: **Receive**, **Start camera**, and fill the view with the
    static, all four corner rings visible.
@@ -99,7 +120,7 @@ need HTTPS, `localhost`, or a page opened from disk.
 - Files up to 109 MB at the default code rate. Nothing is encrypted: anyone who
   can film the screen can read the file.
 - **Patents have had a first look only,** by reading claims, not by a lawyer.
-  The LDPC decoder finds each message with running minimums from both ends of a
+  Both LDPC decoders find each message with running minimums from both ends of a
   check, rather than searching for the two smallest values and choosing between
   them. Keep it that way: the results are identical, and the other method is
   the subject of US patents still in force. Separately, there are active US
@@ -115,6 +136,14 @@ npx vitest run experiments/snow
 ```bash
 npx tsc -p experiments/snow
 ```
+
+```bash
+node experiments/snow/tools/check-gpu.mjs
+```
+
+sends whole files through the simulated camera to the WebGPU receiver. It needs
+Playwright, or a browser of your own to open the page it serves. CI does not
+run it.
 
 ```bash
 node experiments/snow/sim/bench.ts file:typical:44x24:3:30:bytes=700000 qr:typical:40:30

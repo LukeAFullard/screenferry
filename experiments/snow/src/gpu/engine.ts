@@ -166,8 +166,9 @@ export class SnowGpu {
 
   /** Compiles everything. Rejects where there is no usable WebGPU. */
   static async create(gpu: GPU | undefined = globalThis.navigator?.gpu): Promise<SnowGpu> {
-    const adapter = await gpu?.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) throw new Error('This browser has no WebGPU.');
+    if (!gpu) throw new Error('This browser has no WebGPU.');
+    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('This browser offers no graphics chip.');
     const device = await adapter.requestDevice();
     const entries = await Promise.all(
       (Object.keys(SOURCES) as Pass[]).map(async (label) => {

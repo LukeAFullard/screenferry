@@ -6,7 +6,7 @@ import { CELL, layoutFor, MARGIN } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
 import type { LumaImage } from '../src/receiver.ts';
 import { fitScreen, type Fit } from './fit.ts';
-import { DecodePool, FrameQueue, type Capture } from './pools.ts';
+import { DecodePool, FrameQueue, Unavailable, type Capture, type Chip } from './pools.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const kb = (bytes: number): string =>
@@ -31,6 +31,7 @@ function open(name: string): void {
     $(t.dataset.tab!).hidden = !on;
   }
   if (name !== 'receive') scan?.stop();
+  else if (chipWanted() === 'auto') void race(); // so that it is over by the time the camera starts
 }
 for (const t of tabs)
   t.onclick = () => {
@@ -186,15 +187,23 @@ $('show').onclick = () => void show();
 /** Feeds captures through the workers and rebuilds the payload. */
 class Intake {
   readonly assembler = new SnowAssembler();
-  readonly pool: DecodePool;
+  pool: DecodePool;
   readonly totals = { captures: 0, locked: 0, tried: 0, decoded: 0, ms: 0 };
   private readonly finished = new Set<number>();
+  private readonly known: { generation: number; id: number }[] = [];
   /** When the first and the latest piece arrived. */
   first = 0;
   last = 0;
 
-  constructor(onError: (message: string) => void) {
-    this.pool = new DecodePool(onError);
+  constructor(pool: DecodePool) {
+    this.pool = pool;
+  }
+
+  /** Carries on with another pool, from what has arrived so far. */
+  switchTo(pool: DecodePool): void {
+    this.pool.stop();
+    this.pool = pool;
+    pool.markDone(this.known);
   }
 
   async read(image: LumaImage): Promise<Capture> {
@@ -209,7 +218,7 @@ class Intake {
     for (const s of c.symbols) {
       if (this.assembler.complete) break;
       this.assembler.add(s);
-      done.push(s);
+      done.push({ generation: s.generation, id: s.id });
       if (!this.assembler.finished(s.generation) || this.finished.has(s.generation)) continue;
       this.finished.add(s.generation);
       for (let id = 0; id < 256; id++) done.push({ generation: s.generation, id });
@@ -217,7 +226,8 @@ class Intake {
     if (done.length > 0) {
       this.first ||= performance.now();
       this.last = performance.now();
-      this.pool.markDone(done.map(({ generation, id }) => ({ generation, id })));
+      this.known.push(...done);
+      this.pool.markDone(done);
     }
     return c;
   }
@@ -252,28 +262,26 @@ async function receive(): Promise<void> {
   const camera = new Camera(video);
   let on = true;
   let failure: string | undefined;
-  const intake = new Intake((m) => {
-    failure = m;
-    on = false;
-  });
   scan = { stop: () => (on = false) };
   received = undefined;
   $('save').hidden = $('copy').hidden = true;
   $('camera').textContent = 'Stop camera';
   $('progress').style.width = '0';
   status.textContent = 'Starting the camera.';
-  const started = performance.now();
+  let intake: Intake | undefined;
+  let started = 0;
+  let over = false;
   let dropped = 0;
   let recent: { at: number; bytes: number; c: Capture }[] = [];
 
-  const update = (c: Capture): void => {
+  const update = (intake: Intake, c: Capture): void => {
     const { assembler, totals, first, last } = intake;
     const now = performance.now();
     recent.push({ at: now, bytes: assembler.bytesReceived, c });
     recent = recent.filter((r) => now - r.at < 1000);
     // Advise on the last second, not on one unlucky picture.
     const locked = recent.filter((r) => r.c.locked);
-    if (on)
+    if (on && !assembler.complete)
       status.textContent = advise(
         locked.length > recent.length / 4
           ? {
@@ -303,6 +311,7 @@ async function receive(): Promise<void> {
       ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
       ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
       ['Work per picture', `${(totals.ms / totals.captures).toFixed(0)} ms`],
+      ['Read by', intake.pool.chip === 'gpu' ? 'graphics chip' : 'processor'],
     ];
     $('numbers').innerHTML = numbers
       .map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`)
@@ -318,6 +327,12 @@ async function receive(): Promise<void> {
     await track
       ?.applyConstraints({ ...track.getConstraints(), frameRate: { ideal } })
       .catch(() => {});
+    const fail = (m: string): void => {
+      failure = m;
+      on = false;
+    };
+    intake = await openIntake(() => (status.textContent = 'Getting ready.'), fail);
+    started = performance.now();
     while (on && !intake.assembler.complete) {
       let image: LumaImage | undefined = await camera.grabLumaFrame();
       if (!image) {
@@ -337,7 +352,8 @@ async function receive(): Promise<void> {
         dropped++;
         continue;
       }
-      void intake.read(image).then(update);
+      const reader = intake;
+      void reader.read(image).then((c) => over || update(reader, c));
     }
     if (failure) throw new Error(failure);
     if (intake.assembler.complete) {
@@ -354,7 +370,8 @@ async function receive(): Promise<void> {
           ? 'No camera found on this device.'
           : `Stopped: ${message(e)}`;
   } finally {
-    intake.pool.stop();
+    over = true;
+    intake?.pool.stop();
     camera.stop();
     scan = undefined;
     $('view').hidden = true;
@@ -362,12 +379,42 @@ async function receive(): Promise<void> {
   }
 }
 let numbers: string[][] = [];
+/** A pool of the kind wanted, or else on the processor, which also takes over should the chip fail later. */
+async function openIntake(onWait: () => void, onError: (m: string) => void): Promise<Intake> {
+  const wanted = chipWanted();
+  if (wanted === 'auto') onWait();
+  const chip = wanted === 'auto' ? await race() : wanted;
+  const onCpu = (): Promise<DecodePool> => DecodePool.open('cpu', onError);
+  if (wanted !== 'auto') $('chip-note').textContent = '';
+  if (chip === 'cpu') return new Intake(await onCpu());
+  const explain = (m: string): void =>
+    void ($('chip-note').textContent = `The processor took over from the graphics chip. ${m}`);
+  try {
+    const intake: Intake = new Intake(
+      await DecodePool.open('gpu', (m) => {
+        explain(m);
+        void onCpu().then(
+          (pool) => intake.switchTo(pool),
+          (e) => onError(message(e)),
+        );
+      }),
+    );
+    return intake;
+  } catch (e) {
+    explain(message(e));
+    return new Intake(await onCpu());
+  }
+}
 $('camera').onclick = () => (scan ? scan.stop() : void receive());
 
 $('copy').onclick = () =>
   void navigator.clipboard
     .writeText(
-      [...numbers.map(([k, v]) => `${k}: ${v}`), `Browser: ${navigator.userAgent}`].join('\n'),
+      [
+        ...numbers.map(([k, v]) => `${k}: ${v}`),
+        $('chip-note').textContent,
+        `Browser: ${navigator.userAgent}`,
+      ].join('\n'),
     )
     .then(
       () => ($('copy').textContent = 'Copied'),
@@ -423,62 +470,146 @@ function photograph(pixels: Uint8ClampedArray, w: number, h: number): LumaImage 
   return { data, width, height };
 }
 
+/** Computed pictures of a random file being sent. */
+async function film(
+  bytes: number,
+  frames: number,
+): Promise<{ shots: LumaImage[]; encodeMs: number }> {
+  let failure: string | undefined;
+  const queue = new FrameQueue(
+    await packFile(randomFile(bytes)),
+    { cols: 40, rows: 24, rate: 3, depth: 1 },
+    (m) => (failure = m),
+  );
+  try {
+    const started = performance.now();
+    const encoded = [];
+    while (encoded.length < frames && !failure) encoded.push(await queue.wait());
+    if (failure) throw new Error(failure);
+    const encodeMs = (performance.now() - started) / frames;
+    const shots: LumaImage[] = [];
+    for (const f of encoded) {
+      shots.push(photograph(f.pixels, f.width, f.height));
+      await nextPaint();
+    }
+    return { shots, encodeMs };
+  } finally {
+    queue.stop();
+  }
+}
+
+interface Trial {
+  /** Pictures a second, once under way. */
+  rate: number;
+  name: string;
+  payload: Uint8Array | undefined;
+}
+
+/** Reads the pictures and times it, giving up after `limit` ms. */
+async function trial(chip: Chip, shots: LumaImage[], limit = Infinity): Promise<Trial> {
+  let failure: string | undefined;
+  const intake = new Intake(await DecodePool.open(chip, (m) => (failure = m)));
+  // The first pictures also pay for finding the frame and setting up.
+  const warmUp = 2;
+  let started = performance.now();
+  let begun = started;
+  let ended = started;
+  let count = 0;
+  const waiting = new Set<Promise<unknown>>();
+  try {
+    for (const shot of shots) {
+      if (intake.assembler.complete || failure || performance.now() - begun > limit) break;
+      const job: Promise<unknown> = intake.read(shot).then(() => {
+        waiting.delete(job);
+        ended = performance.now();
+        if (++count === warmUp) started = ended;
+        if (count === 1) begun = ended;
+      });
+      waiting.add(job);
+      if (waiting.size >= 2) await Promise.race(waiting);
+    }
+    await Promise.all(waiting);
+    if (failure) throw new Error(failure);
+    const { assembler, pool } = intake;
+    return {
+      rate: (1000 * Math.max(0, count - warmUp)) / Math.max(1, ended - started),
+      name: nameOf(pool),
+      payload: assembler.complete ? assembler.result() : undefined,
+    };
+  } finally {
+    intake.pool.stop();
+  }
+}
+
+const nameOf = ({ chip, size }: DecodePool): string =>
+  chip === 'gpu' ? 'graphics chip' : `processor, ${size} worker${size > 1 ? 's' : ''}`;
+const chipWanted = (): Chip | 'auto' => $<HTMLSelectElement>('chip').value as Chip | 'auto';
+
+let winner: Promise<Chip> | undefined;
+/** Finds out, once, which of the two reads faster on this device. */
+function race(): Promise<Chip> {
+  return (winner ??= (async () => {
+    const note = $('chip-note');
+    try {
+      note.textContent = 'Finding out which reads faster here, the graphics chip or the processor.';
+      // Ask for the chip first: without one there is nothing to find out.
+      (await DecodePool.open('gpu', () => {})).stop();
+      const { shots } = await film(300_000, 8);
+      const cpu = await trial('cpu', shots);
+      const gpu = await trial('gpu', shots, 1500);
+      const [a, b] = gpu.rate > cpu.rate ? [gpu, cpu] : [cpu, gpu];
+      note.textContent = `Reading on the ${a.name}: ${a.rate.toFixed(0)} test pictures a second here, against ${b.rate.toFixed(0)} on the ${b.name}.`;
+      return a === gpu ? 'gpu' : 'cpu';
+    } catch (e) {
+      const why = e instanceof Unavailable ? '' : 'The graphics chip did not pass its test. ';
+      note.textContent = `Reading on the processor. ${why}${message(e)}`;
+      return 'cpu';
+    }
+  })());
+}
+
 async function check(): Promise<void> {
   const button = $<HTMLButtonElement>('run');
   const out = $('result');
   button.disabled = true;
   out.hidden = false;
   out.textContent = 'Encoding.';
-  let failure: string | undefined;
-  const fail = (m: string): void => void (failure = m);
-  const file = randomFile(300_000);
-  const queue = new FrameQueue(
-    await packFile(file),
-    { cols: 40, rows: 24, rate: 3, depth: 1 },
-    fail,
-  );
-  const intake = new Intake(fail);
   try {
-    const shots: LumaImage[] = [];
-    const encoding = performance.now();
-    const frames = 16;
-    const encoded = [];
-    for (let i = 0; i < frames && !failure; i++) encoded.push(await queue.wait());
-    const encodeMs = (performance.now() - encoding) / frames;
-    for (const f of encoded) {
-      shots.push(photograph(f.pixels, f.width, f.height));
-      await nextPaint();
+    const { shots, encodeMs } = await film(300_000, 16);
+    const lines: string[] = [];
+    let best = 0;
+    for (const chip of ['cpu', 'gpu'] as const) {
+      out.textContent = [...lines, 'Decoding.'].join('\n');
+      try {
+        const { payload, rate, name } = await trial(chip, shots);
+        if (!payload) throw new Error('not everything arrived');
+        const back = await unpackFile(payload); // throws unless the checksum matches
+        best = Math.max(best, rate);
+        lines.push(
+          `Passed on the ${name}: ${kb(back.size)} arrived whole, ${rate.toFixed(0)} pictures a second.`,
+        );
+      } catch (e) {
+        const which = chip === 'gpu' ? 'graphics chip' : 'processor';
+        lines.push(
+          chip === 'gpu' && e instanceof Unavailable
+            ? `Graphics chip not used. ${message(e)}`
+            : `Failed on the ${which}: ${message(e)}`,
+        );
+      }
     }
-    out.textContent = 'Decoding.';
-    const started = performance.now();
-    const waiting = new Set<Promise<unknown>>();
-    let used = 0;
-    for (const shot of shots) {
-      if (intake.assembler.complete || failure) break;
-      used++;
-      const job: Promise<unknown> = intake.read(shot).then(() => waiting.delete(job));
-      waiting.add(job);
-      if (waiting.size >= 2) await Promise.race(waiting);
-    }
-    while (waiting.size > 0 && !failure) await Promise.race(waiting);
-    const seconds = (performance.now() - started) / 1000;
-    if (failure) throw new Error(failure);
-    if (!intake.assembler.complete)
-      throw new Error(`only ${Math.round(intake.assembler.progress * 100)}% arrived`);
-    const back = await unpackFile(intake.assembler.result());
-    const rate = used / seconds;
-    out.textContent = [
-      `Passed: ${kb(back.size)} arrived whole, checksum matches.`,
-      `Reads ${rate.toFixed(0)} pictures a second on ${intake.pool.size} workers` +
-        (rate >= 30 ? ', enough for a 30 fps camera.' : ', fewer than a 30 fps camera takes.'),
+    lines.push(
+      best >= 60
+        ? 'Reads fast enough for a 60 fps camera.'
+        : best >= 30
+          ? 'Reads fast enough for a 30 fps camera, not for 60.'
+          : 'Reads fewer pictures than a 30 fps camera takes.',
       `Makes ${(1000 / encodeMs).toFixed(0)} frames a second` +
         (encodeMs <= 33 ? ', enough to send at 30.' : ', so choose a lower rate when sending.'),
-    ].join('\n');
+    );
+    out.textContent = lines.join('\n');
   } catch (e) {
     out.textContent = `Failed: ${message(e)}`;
   } finally {
-    queue.stop();
-    intake.pool.stop();
     button.disabled = false;
   }
 }

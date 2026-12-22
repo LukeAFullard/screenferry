@@ -159,6 +159,11 @@
       .choices span {
         font-size: 14px;
       }
+      .pair {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+      }
       .row {
         display: flex;
         flex-wrap: wrap;
@@ -293,16 +298,29 @@
         <div class="row">
           <button class="go" id="camera">Start camera</button>
           <button class="go" id="save" hidden>Save file</button>
-          <label for="speed">Camera speed</label>
-          <select id="speed">
-            <option value="60" selected>60 fps if it can</option>
-            <option value="30">30 fps</option>
-          </select>
+        </div>
+        <div class="row">
+          <span class="pair">
+            <label for="speed">Camera speed</label>
+            <select id="speed">
+              <option value="60" selected>60 fps if it can</option>
+              <option value="30">30 fps</option>
+            </select>
+          </span>
+          <span class="pair">
+            <label for="chip">Read on</label>
+            <select id="chip">
+              <option value="auto" selected>whichever is faster</option>
+              <option value="gpu">the graphics chip</option>
+              <option value="cpu">the processor</option>
+            </select>
+          </span>
         </div>
         <p id="status" aria-live="polite">Hold this device so the static fills its view.</p>
         <div class="bar"><div id="progress"></div></div>
         <div id="view" hidden><video id="video" playsinline muted></video></div>
         <dl id="numbers"></dl>
+        <p class="soft" id="chip-note"></p>
         <p class="soft">
           Hold a phone sideways for a wide screen. Keep all four corner rings in view.
         </p>
@@ -313,7 +331,7 @@
         <h2>How fast can this device read?</h2>
         <p>
           Sends 300 KB through the real encoder and decoder, with a computed picture in place of the
-          camera. No flicker, nothing is shown.
+          camera, on the processor and on the graphics chip. No flicker, nothing is shown.
         </p>
         <button class="go" id="run">Run check</button>
         <pre id="result" hidden></pre>
