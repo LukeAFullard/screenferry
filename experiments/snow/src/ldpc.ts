@@ -21,7 +21,7 @@ export const RATES = [
   { name: '5/6', rows: 4 },
 ] as const;
 
-const NORMALIZATION = 0.78;
+export const NORMALIZATION = 0.78;
 
 export class Ldpc {
   readonly rateIndex: number;
