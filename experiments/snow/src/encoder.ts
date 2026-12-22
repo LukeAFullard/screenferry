@@ -117,15 +117,15 @@ function drawSlot(grid: Uint8Array, l: Layout, slot: number, bits: Uint8Array): 
 
 function drawFixedParts(grid: Uint8Array, l: Layout, phase: number): void {
   for (let cell = 0; cell < l.cols * l.rows; cell++) {
+    if (!l.hasPilots[cell]) continue;
     const origin = cellOrigin(l, cell);
-    if (l.hasPilots[cell]) {
-      // Harmless noise for the few cells that no slot or header claims.
-      for (let i = 0; i < 256; i++)
-        grid[moduleAt(l, origin, i)] = (hash32(cell, i, phase) >>> 9) & 1;
-      PILOT_OFFSETS.forEach(
-        ([x, y], p) => (grid[origin + y * l.width + x] = pilotBit(cell, p, phase)),
-      );
-    }
+    PILOT_OFFSETS.forEach(([x, y], p) => {
+      grid[origin + y * l.width + x] = pilotBit(cell, p, phase);
+    });
+  }
+  for (const cell of l.spareCells) {
+    const origin = cellOrigin(l, cell);
+    for (const p of CELL_DATA) grid[moduleAt(l, origin, p)] = (hash32(cell, p, phase) >>> 9) & 1;
   }
   // Finder: concentric 1:1:3:1:1 squares in 2-module units, tucked into the outer corner of its cell.
   for (const right of [0, 1]) {

@@ -33,6 +33,7 @@ export class Ldpc {
   /** Per layer: participating columns and their shifts. */
   private readonly layers: { cols: Int32Array; shifts: Int32Array; offset: number }[] = [];
   private readonly messages: Float32Array;
+  private readonly lambda: Uint8Array;
   private readonly shiftTable: number[][];
 
   constructor(rateIndex: number, table: number[][] = LDPC_SHIFTS[rateIndex]) {
@@ -60,36 +61,37 @@ export class Ldpc {
       edges += cols.length * Z;
     }
     this.messages = new Float32Array(edges);
+    this.lambda = new Uint8Array(this.rows * Z);
   }
 
   /** Expands `infoBytes` of data into `N` bits (one per byte, 0/1) in `out`. */
   encode(info: Uint8Array, out: Uint8Array): void {
     const { k, rows, infoCols } = this;
     for (let i = 0; i < k; i++) out[i] = (info[i >> 3] >> (7 - (i & 7))) & 1;
-    const lambda = new Uint8Array(rows * Z);
+    const lambda = this.lambda.fill(0);
+    /** to[at + r] ^= out[from + (r + shift) mod Z], without a modulo per bit. */
+    const add = (to: Uint8Array, at: number, from: number, shift: number): void => {
+      const wrap = Z - shift;
+      for (let r = 0; r < wrap; r++) to[at + r] ^= out[from + shift + r];
+      for (let r = wrap; r < Z; r++) to[at + r] ^= out[from - wrap + r];
+    };
     for (let i = 0; i < rows; i++) {
       for (let j = 0; j < infoCols; j++) {
         const s = this.shiftTable[i][j];
-        if (s < 0) continue;
-        for (let r = 0; r < Z; r++) lambda[i * Z + r] ^= out[j * Z + ((r + s) % Z)];
+        if (s >= 0) add(lambda, i * Z, j * Z, s);
       }
     }
+    // Summing all rows cancels every parity block but the first.
     const p = k;
-    for (let r = 0; r < Z; r++) {
-      let x = 0;
-      for (let i = 0; i < rows; i++) x ^= lambda[i * Z + r];
-      out[p + r] = x;
-    }
-    const first = this.shiftTable[0][infoCols];
+    out.fill(0, p, N);
+    for (let i = 0; i < rows; i++) for (let r = 0; r < Z; r++) out[p + r] ^= lambda[i * Z + r];
     const mid = rows >> 1;
     for (let i = 0; i < rows - 1; i++) {
-      for (let r = 0; r < Z; r++) {
-        let x = lambda[i * Z + r];
-        if (i === 0) x ^= out[p + ((r + first) % Z)];
-        else x ^= out[p + i * Z + r];
-        if (i === mid) x ^= out[p + r];
-        out[p + (i + 1) * Z + r] = x;
-      }
+      const at = p + (i + 1) * Z;
+      for (let r = 0; r < Z; r++) out[at + r] = lambda[i * Z + r];
+      if (i === 0) add(out, at, p, this.shiftTable[0][infoCols]);
+      else add(out, at, p + i * Z, 0);
+      if (i === mid) add(out, at, p, 0);
     }
   }
 

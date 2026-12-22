@@ -57,6 +57,8 @@ export interface Layout {
   /** Cells of each slot, CELLS_PER_SLOT per slot. */
   slotCells: Uint16Array;
   slots: number;
+  /** Cells left over: too few for another slot. They carry pilots and filler. */
+  spareCells: Uint16Array;
   /** 1 for cells carrying slots or headers (i.e. with pilots). */
   hasPilots: Uint8Array;
 }
@@ -111,6 +113,7 @@ export function layoutFor(cols: number, rows: number): Layout {
     headerCells: Uint16Array.from(headerCells),
     slotCells: Uint16Array.from(path.slice(0, slots * CELLS_PER_SLOT)),
     slots,
+    spareCells: Uint16Array.from(path.slice(slots * CELLS_PER_SLOT)),
     hasPilots: Uint8Array.from(kind, (k) => (k === 1 ? 0 : 1)),
   };
   cache.set(key, layout);

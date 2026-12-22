@@ -24,6 +24,10 @@ export class SnowAssembler {
     return this.generations[s.generation].add(s.id, s.data);
   }
 
+  /** True once nothing more of this generation is needed. */
+  finished(generation: number): boolean {
+    return this.generations[generation]?.complete ?? false;
+  }
   get complete(): boolean {
     return this.plan !== undefined && this.generations.every((g) => g.complete);
   }
