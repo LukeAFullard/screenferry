@@ -101,6 +101,65 @@ describe('screen to camera', { timeout: 30_000 }, () => {
     read.symbols.forEach((s) => assembler.add(s));
     expect(assembler.result()).toEqual(new Uint8Array(8_000).fill(7));
   });
+  it.each([
+    ['close up', { fill: 1.4 }],
+    ['close up, on its side', { fill: 1.2, tilt: 90, width: 720, height: 720 }],
+    ['close up, upside down and from the side', { fill: 1.3, tilt: 185, yaw: 20 }],
+  ])('reads whatever part of the picture is in view: %s', (_, camera) => {
+    send({ bytes: 6_000, cols: 20, rows: 12, camera });
+  });
+  it('needs none of the corners', () => {
+    const spoil = ({ data, width, height }: Luma): void => {
+      for (let y = 0; y < height; y++)
+        for (let x = 0; x < width; x++)
+          if (Math.min(x, width - x) / width + Math.min(y, height - y) / height < 0.3)
+            data[y * width + x] = 90;
+    };
+    expect(send({ bytes: 15_000, cols: 20, rows: 12, spoil })).toBeLessThan(14);
+  });
+  it('stays with a picture that moves in and out of view', () => {
+    const encoder = new SnowEncoder(new Uint8Array(300_000).fill(7), { cols: 24, rows: 14 });
+    const { width, height } = encoder.layout;
+    const camera = { ...SMALL, width: 1280, height: 720, fill: 0.85, oversample: 1 };
+    const channel = new Channel(camera);
+    const receiver = new SnowReceiver();
+    let locked = 0;
+    const n = 36;
+    for (let k = 0; k < n; k++) {
+      const a = (Math.PI * k) / (n - 1);
+      channel.o.fill = 0.85 + 0.6 * Math.sin(a) ** 2;
+      channel.o.tilt = 12 * Math.sin(2 * a);
+      const shot = channel.capture(k, (f) => ({
+        grid: encoder.frame(f),
+        width,
+        height,
+        margin: MARGIN,
+      }));
+      if (receiver.process(shot).decoded > 0) locked++;
+    }
+    expect(locked).toBeGreaterThanOrEqual(n - 3);
+  });
+  it('puts a picture together from photos of its parts', () => {
+    const file = new Uint8Array(12_000).fill(7);
+    const encoder = new SnowEncoder(file, { cols: 30, rows: 17 });
+    const { width, height } = encoder.layout;
+    const grid = encoder.frame(0);
+    const camera = { width: 1440, height: 810, oversample: 1, jpeg: 90 };
+    const photo = new Channel(camera).capture(0, () => ({ grid, width, height, margin: MARGIN }));
+    const assembler = new SnowAssembler();
+    const receiver = new SnowReceiver({ patient: true });
+    const w = 820;
+    for (const x of [0, photo.width - w]) {
+      const part = new Uint8Array(w * photo.height);
+      for (let y = 0; y < photo.height; y++)
+        part.set(photo.data.subarray(y * photo.width + x, y * photo.width + x + w), y * w);
+      const read = receiver.process({ data: part, width: w, height: photo.height });
+      expect(read.decoded).toBeGreaterThan(0);
+      expect(assembler.complete).toBe(false);
+      read.symbols.forEach((s) => assembler.add(s));
+    }
+    expect(assembler.result()).toEqual(file);
+  });
   it('finds nothing in pictures without a sender', () => {
     const next = xorshift32(5);
     const receiver = new SnowReceiver();

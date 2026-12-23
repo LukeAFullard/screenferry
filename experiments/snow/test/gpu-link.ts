@@ -72,10 +72,23 @@ const LINKS: Record<string, Link> = {
   'black and white': { bytes: 15_000 },
   'four greys': { bytes: 30_000, depth: 2 },
   'poor conditions': { bytes: 8_000, cols: 13, rows: 8, camera: PRESETS.hard },
-  'frames mixed by a slow camera': { bytes: 12_000, camera: { displayFps: 60, cameraFps: 29 } },
+  'frames mixed by a slow camera': { bytes: 40_000, camera: { displayFps: 60, cameraFps: 29 } },
   'a barrel lens': { bytes: 6_000, camera: { lens: 0.03 } },
   'a pincushion lens': { bytes: 6_000, camera: { lens: -0.02 } },
   'large dots': { bytes: 6_000, cols: 10, rows: 8, camera: { width: 1920, height: 1080 } },
+  'a close-up': {
+    bytes: 12_000,
+    cols: 24,
+    rows: 14,
+    camera: { width: 1280, height: 720, fill: 1.4 },
+  },
+  'a close-up on its side, in greys': {
+    bytes: 12_000,
+    cols: 20,
+    rows: 16,
+    depth: 2,
+    camera: { width: 1280, height: 720, fill: 1.3, tilt: 90 },
+  },
   'a covered corner': {
     bytes: 15_000,
     spoil: ({ data, width, height }, k) => {

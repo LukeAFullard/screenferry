@@ -48,7 +48,7 @@ export interface Fragment {
 /** A vector of the rhythm: cycles per pixel. */
 type Wave = [number, number];
 
-const SIZE = 256;
+const SIZE = 256; // a power of two
 /** A window that fades towards its edges. */
 const hann = (n: number): Float64Array =>
   Float64Array.from({ length: n }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * (i + 0.5)) / n));
@@ -110,27 +110,38 @@ function edges({ src, width, height }: Photo): Float32Array {
 /** Share of the contrast of pilots that their product has to explain. Other modules get to 0.3. */
 const LEAST_SHARE = 0.4;
 
+/** Two circles around a line in the spectrum, to compare it with. */
+const AROUND = Array.from({ length: 32 }, (_, k) => {
+  const a = (k * Math.PI) / 16,
+    d = k & 1 ? 5 : 8;
+  return [Math.round(d * Math.cos(a)), Math.round(d * Math.sin(a))];
+});
+
 /** How far above its surroundings a line in the spectrum has to be. Chance gets to 15, real grids past 60. */
 const STANDS_OUT = 25;
 
 /** The two strongest rhythms at right angles in a square of the picture, if there are any. */
-function rhythm(edge: Float32Array, width: number, x0: number, y0: number): [Wave, Wave] | null {
+function rhythm(photo: Photo, scale: number, x0: number, y0: number): [Wave, Wave] | null {
+  const width = SIZE + 2;
+  const edge = edges(shrink(photo, scale, x0 - 1, y0 - 1, width, width));
   const re = new Float64Array(SIZE * SIZE),
     im = new Float64Array(SIZE * SIZE);
   let mean = 0;
   for (let y = 0; y < SIZE; y++)
-    for (let x = 0; x < SIZE; x++) mean += edge[(y0 + y) * width + x0 + x];
+    for (let x = 0; x < SIZE; x++) mean += edge[(y + 1) * width + x + 1];
   mean /= SIZE * SIZE;
   if (mean < 20) return null; // nothing here but a blank wall
   for (let y = 0; y < SIZE; y++)
     for (let x = 0; x < SIZE; x++)
-      re[y * SIZE + x] = (edge[(y0 + y) * width + x0 + x] - mean) * HANN[x] * HANN[y];
+      re[y * SIZE + x] = (edge[(y + 1) * width + x + 1] - mean) * HANN[x] * HANN[y];
   for (let y = 0; y < SIZE; y++) fft(re, im, y * SIZE, 1);
   for (let x = 0; x < SIZE; x++) fft(re, im, x, SIZE);
   const power = new Float64Array(SIZE * SIZE);
   for (let i = 0; i < power.length; i++) power[i] = re[i] * re[i] + im[i] * im[i];
-  const at = (x: number, y: number): number =>
-    power[((y + SIZE) % SIZE) * SIZE + ((x + SIZE) % SIZE)];
+  const at = (x: number, y: number): number => power[(y & (SIZE - 1)) * SIZE + (x & (SIZE - 1))];
+
+  let typical = 0;
+  for (const p of power) typical += p / power.length;
 
   // Lines that stand out from their surroundings, in half of the plane: the other half mirrors it.
   const found: { wave: Wave; score: number }[] = [];
@@ -138,16 +149,13 @@ function rhythm(edge: Float32Array, width: number, x0: number, y0: number): [Wav
   for (let y = 0; y < H; y++) {
     for (let x = -H + 1; x < H; x++) {
       if (y === 0 && x <= 0) continue;
-      const r = Math.hypot(x, y);
-      if (r < 0.11 * SIZE || r > 0.56 * SIZE) continue;
+      const r = x * x + y * y;
+      if (r < (0.11 * SIZE) ** 2 || r > (0.56 * SIZE) ** 2) continue;
       const p = at(x, y);
+      if (p < typical) continue;
       if (p < at(x - 1, y) || p < at(x + 1, y) || p < at(x, y - 1) || p < at(x, y + 1)) continue;
       let around = 0;
-      for (let k = 0; k < 32; k++) {
-        const a = (k * Math.PI) / 16,
-          d = k & 1 ? 5 : 8;
-        around += at(Math.round(x + d * Math.cos(a)), Math.round(y + d * Math.sin(a)));
-      }
+      for (const [i, j] of AROUND) around += at(x + i, y + j);
       const score = (32 * p) / (around + 1e-9);
       if (score < STANDS_OUT) continue;
       const between = (l: number, m: number, n: number): number => {
@@ -278,6 +286,7 @@ function follow(
   startY: number,
   waves: [Wave, Wave],
   size: number,
+  most = Infinity,
 ): Spot[] {
   const nx = Math.floor((width - size - 2) / HOP) + 1,
     ny = Math.floor((height - size - 2) / HOP) + 1;
@@ -299,7 +308,7 @@ function follow(
   ); // prettier-ignore
   const out: Spot[] = [];
   let wave = [first];
-  while (wave.length > 0) {
+  while (wave.length > 0 && out.length < most) {
     const fresh: number[] = [];
     for (const at of wave) {
       const i = at % nx,
@@ -512,6 +521,13 @@ function factor({ value, cols, rows }: Modules, du: number, dv: number): Product
   return { du, dv, across, down, share: strength / (total + 1e-9) };
 }
 
+/** The two likeliest of the 64 places that the pilots could be in. */
+function products(modules: Modules): Product[] {
+  const all: Product[] = [];
+  for (let dv = 0; dv < 8; dv++) for (let du = 0; du < 8; du++) all.push(factor(modules, du, dv));
+  return all.sort((a, b) => b.share - a.share).slice(0, 2);
+}
+
 /** Where a run of values fits in a sequence: value `i` belongs to place `at + way * i`. */
 interface Match {
   at: number;
@@ -714,16 +730,26 @@ function readHeader(m: Modules, { toFrame }: Placing): FrameHeader | null {
   return null;
 }
 
-/** Averages blocks of 2 x 2 pixels. */
-function halve({ src, width, height }: Photo): Photo {
-  const w = width >> 1,
-    h = height >> 1;
+/** Averages blocks of `scale` x `scale` pixels, for the part from (x0, y0) of the smaller picture. */
+function shrink(
+  { src, width }: Photo,
+  scale: number,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+): Photo {
   const out = new Uint8Array(w * h);
+  const row = new Uint32Array(w);
+  const half = (scale * scale) >> 1,
+    shift = 2 * Math.log2(scale);
   for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = 2 * y * width + 2 * x;
-      out[y * w + x] = (src[i] + src[i + 1] + src[i + width] + src[i + width + 1] + 2) >> 2;
+    row.fill(half);
+    for (let j = 0; j < scale; j++) {
+      let at = ((y0 + y) * scale + j) * width + x0 * scale;
+      for (let x = 0; x < w; x++) for (let i = 0; i < scale; i++) row[x] += src[at++];
     }
+    for (let x = 0; x < w; x++) out[y * w + x] = row[x] >> shift;
   }
   return { src: out, lin: new Int16Array(0), width: w, height: h };
 }
@@ -736,49 +762,87 @@ const PLACES = [
   [0.75, 0.3],
   [0.25, 0.7],
 ];
+/** What to look for in every capture, as [scale, place]: a rhythm of small dots, larger ones, or huge ones. */
+const LOOKS = [
+  [1, 0],
+  [2, 0],
+  [4, 0],
+  [1, 1],
+  [2, 2],
+  [1, 3],
+  [2, 1],
+  [1, 2],
+];
+const THOROUGH = [1, 2, 4, 8].flatMap((scale) => PLACES.map((_, place) => [scale, place]));
+/** So many looks at a capture if there is no reason to expect anything. */
+const GLANCE = 2;
+/** This many spots tell whether it is worth following a rhythm all over the picture. */
+const TASTE = 70;
 
 /**
- * Finds the grid from any part of a frame. `patient` looks in more places and
- * for larger dots; without it this takes some tens of milliseconds.
+ * Finds the grid from any part of a frame. In a live view, `turn` counts the
+ * captures without a find: all of them together look everywhere, but none takes
+ * long. Without it this looks at all of LOOKS, or even more places if `patient`.
  */
-export function findFragment(photo: Photo, patient = false): Fragment | null {
-  let small = photo;
-  for (let scale = 1; scale <= (patient ? 8 : 4); scale *= 2) {
-    if (scale > 1) small = halve(small);
-    const { width, height } = small;
-    if (Math.min(width, height) < SIZE + 2) break;
-    const edge = edges(small);
-    for (const [fx, fy] of patient ? PLACES : PLACES.slice(0, 3)) {
-      const x0 = Math.round(1 + fx * (width - SIZE - 2)),
-        y0 = Math.round(1 + fy * (height - SIZE - 2));
-      const waves = rhythm(edge, width, x0, y0);
-      if (!waves) continue;
-      let spots: Spot[] = [];
-      for (const size of WINDOWS)
-        if (spots.length < 40)
-          spots = follow(edge, width, height, x0 + SIZE / 2, y0 + SIZE / 2, waves, size);
-      if (spots.length < 9) continue;
-      const modules = sample(photo, spots, scale);
+export function findFragment(
+  photo: Photo,
+  { patient = false, turn }: { patient?: boolean; turn?: number } = {},
+): Fragment | null {
+  const looks = patient
+    ? THOROUGH
+    : turn === undefined
+      ? LOOKS
+      : LOOKS.slice((turn * GLANCE) % LOOKS.length).slice(0, GLANCE);
+  let small: { scale: number; edge: Float32Array } | undefined;
+  /** Overtones of larger dots, which show everywhere. */
+  const skip = new Set<number>();
+  for (const [scale, place] of looks) {
+    if (skip.has(scale)) continue;
+    const width = Math.floor(photo.width / scale),
+      height = Math.floor(photo.height / scale);
+    if (Math.min(width, height) < SIZE + 2) continue;
+    const [fx, fy] = PLACES[place];
+    const x0 = Math.round(1 + fx * (width - SIZE - 2)),
+      y0 = Math.round(1 + fy * (height - SIZE - 2));
+    const waves = rhythm(photo, scale, x0, y0);
+    if (!waves) continue;
+    if (small?.scale !== scale)
+      small = {
+        scale,
+        edge: edges(scale === 1 ? photo : shrink(photo, scale, 0, 0, width, height)),
+      };
+    const { edge } = small;
+    const track = (size: number, most?: number): Spot[] =>
+      follow(edge, width, height, x0 + SIZE / 2, y0 + SIZE / 2, waves, size, most);
+    let size = WINDOWS[0];
+    let spots = track(size, TASTE);
+    if (spots.length < 40) spots = track((size = WINDOWS[1]), TASTE);
+    if (spots.length < 9) continue;
+    let modules = sample(photo, spots, scale);
+    if (!modules) continue;
+    let best = products(modules);
+    if (best[0].share < LEAST_SHARE) {
+      if (spots.length >= 40) skip.add(scale);
+      continue;
+    }
+    if (spots.length >= TASTE) {
+      spots = track(size);
+      modules = sample(photo, spots, scale);
       if (!modules) continue;
-      const products: Product[] = [];
-      for (let dv = 0; dv < 8; dv++)
-        for (let du = 0; du < 8; du++) products.push(factor(modules, du, dv));
-      products.sort((a, b) => b.share - a.share);
-      // Followed far and wide, and yet no pilots: this is an overtone of larger dots.
-      if (products[0].share < LEAST_SHARE && spots.length >= 40) break;
-      for (const product of products.slice(0, 2)) {
-        if (product.share < LEAST_SHARE) break;
-        for (const placing of placings(product).slice(0, 3)) {
-          const header = readHeader(modules, placing);
-          if (!header) continue;
-          const points = spots.map((s) => [
-            ...placing.toFrame(s.u - modules.u0, s.v - modules.v0),
-            s.x * scale,
-            s.y * scale,
-          ]);
-          const wave = (Math.hypot(...waves[0]) + Math.hypot(...waves[1])) / 2;
-          return { header, points, pitch: scale / wave };
-        }
+      best = products(modules);
+    }
+    for (const product of best) {
+      if (product.share < LEAST_SHARE) break;
+      for (const placing of placings(product).slice(0, 3)) {
+        const header = readHeader(modules, placing);
+        if (!header) continue;
+        const points = spots.map((s) => [
+          ...placing.toFrame(s.u - modules!.u0, s.v - modules!.v0),
+          s.x * scale,
+          s.y * scale,
+        ]);
+        const wave = (Math.hypot(...waves[0]) + Math.hypot(...waves[1])) / 2;
+        return { header, points, pitch: scale / wave };
       }
     }
   }

@@ -374,7 +374,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) r: u3
       let a = bitcast<f32>(setup[slot * ${PHASES * CELLS_PER_SLOT}u + i]);
       signal += a * a;
     }
-    noise = max(0.004, total / ${N}.0 - signal / ${CELLS_PER_SLOT}.0);
+    // Of a slot that is partly out of view, the pilots know better.
+    if (noise == 0.0) { noise = max(0.004, total / ${N}.0 - signal / ${CELLS_PER_SLOT}.0); }
   }
   state[${STATE_HEAD}u + slot] = noise;
 }`;

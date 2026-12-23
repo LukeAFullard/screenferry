@@ -164,6 +164,10 @@ const LEADS = 96;
 const SURE = 4.8;
 /** The same for one that is right next to where it is expected. */
 const LIKELY = 4;
+/** And for a single group. They get to 9 if the picture is clear. */
+const CERTAIN = 6.5;
+/** Share of the patches in view that should fit. A right lock gets past 0.7, a wrong one to 0.2. */
+const FITS = 0.6;
 /** Where to look for those groups, as fractions of the picture. */
 const LEAD_PLACES = [
   [0.5, 0.5],
@@ -227,6 +231,11 @@ export abstract class FrontEnd {
   private turn = 0;
   /** Consecutive captures in which a lock could not be confirmed by a readable header. */
   protected misses = 0;
+  /** Captures since most of the picture was where it should be, and how many to accept before looking afresh. */
+  private doubts = 0;
+  private trust = 1;
+  /** Captures without a sign of a sender. */
+  private idle = 0;
   protected header: FrameHeader | undefined;
   protected plan: GenerationPlan | undefined;
   protected done = new Set<number>();
@@ -403,7 +412,18 @@ export abstract class FrontEnd {
     if (!lock) return;
     const s = bin / next;
     const quad = lock.quad.map((f) => ({ ...f, x: f.x * s, y: f.y * s, pitch: f.pitch * s }));
-    this.lock = { ...lock, quad, bend: lock.bend.map((v) => v * s), drift: undefined };
+    const { drift } = lock;
+    this.lock = {
+      ...lock,
+      quad,
+      bend: lock.bend.map((v) => v * s),
+      drift:
+        drift &&
+        ((p) => {
+          const { x, y } = drift({ x: p.x / s, y: p.y / s });
+          return { x: x * s, y: y * s };
+        }),
+    };
   }
 
   /** Dot size in the camera's own pixels. */
@@ -577,7 +597,8 @@ export abstract class FrontEnd {
       },
     });
     let tracked: Lock | null = null;
-    const { lock } = this;
+    // One photo says nothing about where to look in the next.
+    const lock = this.opts.patient ? undefined : this.lock;
     if (lock) {
       const { quad, seen } = lock.loose
         ? { quad: lock.quad, seen: [false, false, false, false] }
@@ -598,12 +619,14 @@ export abstract class FrontEnd {
         // One capture may just be blurred.
         else if (this.misses < 1 || rings === 2) tracked = { ...lock, quad, seen };
       }
-      const steady = tracked?.loose || seen.every(Boolean);
-      if (tracked && !(this.barren >= this.patience && steady)) return tracked;
-      // The corners are there but nothing can be read. Perhaps this is another sender by now, or the
-      // bend went astray: look afresh, less and less often if that does not help either.
-      this.barren = 0;
-      this.patience = Math.min(64, this.patience * 2);
+      // It is there but nothing can be read: perhaps this is another sender by now, or the bend went
+      // astray. Or most of it does not fit: something is in the way, or it slipped. Look afresh, less
+      // and less often if that does not help either.
+      const barren = this.barren >= this.patience && (tracked?.loose || seen.every(Boolean));
+      const slipped = this.doubts >= this.trust && !seen.every(Boolean);
+      if (tracked && !barren && !slipped) return tracked;
+      if (barren || !tracked) [this.barren, this.patience] = [0, Math.min(64, this.patience * 2)];
+      if (slipped) [this.doubts, this.trust] = [0, Math.min(64, this.trust * 2)];
     }
     if (!this.wholeImage) k.fn.linearize(src, width, 0, height, this.lut, lin);
     this.wholeImage = true;
@@ -618,9 +641,10 @@ export abstract class FrontEnd {
         src: k.u8(src, width * height),
         lin: k.i16(lin, width * height),
       },
-      this.opts.patient,
+      { patient: this.opts.patient, turn: lock ? undefined : this.idle++ },
     );
     const loose = part && this.lockOnto(part);
+    if (loose) this.idle = 0;
     if (loose) return { ...loose, drift: this.driftSince(lock, loose) };
     if (this.opts.patient) {
       // The likeliest corners may still be the wrong ones: try a plain lens on all of them first.
@@ -766,7 +790,7 @@ export abstract class FrontEnd {
       py = k.f32(pyAt, n),
       pil = k.f32(pilAt, n * PHASES);
     /** Looks for each group around where `move` would take it, the surest first. */
-    const search = (move: Move, reach: number, step: number, sure: number, all: boolean) => {
+    const search = (move: Move, reach: number, step: number, sure: number) => {
       const side = 2 * Math.round(reach / step) + 1;
       const found: number[][] = [];
       let best = 0;
@@ -805,25 +829,31 @@ export abstract class FrontEnd {
         if (score[top] > best) found.unshift(at);
         else found.push(at);
         best = Math.max(best, score[top]);
-        if (!all) break;
       }
       return { found, best };
     };
 
-    // First where it was heading. If it is not there: all around, perhaps moving in or out.
-    const zoom = (by: number): Move => {
-      return ({ x, y }) => ({ x: width / 2 + (x - width / 2) * by, y: height / 2 + (y - height / 2) * by }); // prettier-ignore
+    // First where it was heading. If it is not there: all around, perhaps moving in or out, or rolling.
+    const turn = (c: number, s: number): Move => {
+      const [mx, my] = [width / 2, height / 2];
+      return ({ x, y }) => ({
+        x: mx + (x - mx) * c - (y - my) * s,
+        y: my + (x - mx) * s + (y - my) * c,
+      });
     };
-    const guesses = [1, 1.05, 0.95].map((by) => ({ move: zoom(by), reach: 24, step: 0.75 }));
+    const guesses = [turn(1, 0), turn(1, 0.04), turn(1, -0.04), turn(1.05, 0), turn(0.95, 0)].map(
+      (move) => ({ move, reach: 24, step: 0.75 }),
+    );
     if (lock.drift) guesses.unshift({ move: lock.drift, reach: 8, step: 0.6 });
     for (const { move, reach, step } of guesses) {
-      const first = similarity(search(move, reach, step, SURE, reach < 10).found, 2 * pitch, move);
+      // Shifted by a few pilots a group can look much like itself, so they all have a say.
+      const first = similarity(search(move, reach, step, SURE).found, 2 * pitch, move);
       // One group is enough to know where to expect the others, and all of them to be exact.
-      const second =
-        first && similarity(search(first, 8, 0.6, LIKELY, true).found, 1.5 * pitch, first);
-      const last = second && search(second, 2, 0.4, LIKELY, true);
+      const second = first && similarity(search(first, 8, 0.6, LIKELY).found, 1.5 * pitch, first);
+      const last = second && search(second, 2, 0.4, LIKELY);
       const drift = last && similarity(last.found, pitch, second);
-      if (!drift || last.best < SURE) continue;
+      // Chance finds one group somewhere, but not the others next to it.
+      if (!drift || (last.found.length < 3 && last.best < CERTAIN)) continue;
       const quad = lock.quad.map((f) => ({ ...f, ...drift(f) }));
       return { ...lock, quad, seen: [false, false, false, false], loose: true, drift };
     }
@@ -1067,9 +1097,11 @@ export abstract class FrontEnd {
     const px = k.f32(pxAt, most),
       py = k.f32(pyAt, most),
       pil = k.f32(pilAt, most * PHASES);
+    let fits = 0;
     for (const { reach, step, near } of passes) {
       const side = 2 * Math.round(reach / step) + 1;
       const points: number[][] = [];
+      let looked = 0;
       for (let by = 0; by < layout.rows; by += hop) {
         for (let bx = 0; bx < layout.cols; bx += hop) {
           let mx = Math.min(layout.width, (bx + B / 2) * CELL),
@@ -1103,6 +1135,7 @@ export abstract class FrontEnd {
             }
           }
           if (n < 24) continue;
+          looked++;
           // Of a patch that is partly in view, only that part counts.
           if (lock.loose) [mx, my] = [sx / n, sy / n];
           warp.map(mx, my, xy);
@@ -1144,6 +1177,7 @@ export abstract class FrontEnd {
         }
       }
       this.debug.patches = points.length;
+      fits = points.length / Math.max(1, looked);
       if (points.length >= 4) {
         // The corner rings are precise: pin them.
         const c = FINDER_CENTER;
@@ -1162,6 +1196,8 @@ export abstract class FrontEnd {
         warp.fit(points);
       }
     }
+    if (fits < FITS) this.doubts++;
+    else [this.doubts, this.trust] = [0, 1];
     return warp;
   }
 

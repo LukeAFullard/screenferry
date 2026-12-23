@@ -349,13 +349,15 @@ export class SnowGpu {
    * Straightens a photo and hands back the samples around the modules `picks`:
    * four planes of 3 x 3 modules each, side by side (see `Samples`). First
    * corrects the bend of `warp` by the pilots, unless `seen` is left out;
-   * otherwise it says which corner rings are in view.
+   * otherwise it says which corner rings are in view. `active` marks the cells
+   * with pilots in view.
    */
   straighten<T>(
     photo: { data: Uint8Array; width: number; height: number },
     warp: Warp,
     layout: Layout,
     picks: Uint32Array,
+    active: Uint8Array,
     seen: boolean[] | undefined,
     use: (samples: Float32Array) => T,
   ): Promise<T> {
@@ -385,6 +387,7 @@ export class SnowGpu {
     new Float32Array(cam, 80, 4).set(warp.window);
     device.queue.writeBuffer(this.camera, 0, cam);
     device.queue.writeBuffer(this.bend, 0, Float32Array.from(warp.bend));
+    device.queue.writeBuffer(board.buffers.hasPilots, 0, Uint32Array.from(active));
 
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();

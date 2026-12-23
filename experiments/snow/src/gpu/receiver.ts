@@ -2,9 +2,11 @@ import {
   FrontEnd,
   type CaptureReport,
   type Grid,
+  type Lock,
   type LumaImage,
   type Samples,
 } from '../front-end.ts';
+import type { Warp } from '../geometry.ts';
 import type { FrameHeader } from '../header.ts';
 import { CELL_DATA, CELLS_PER_SLOT, PHASES, sequenceFor, type Layout } from '../layout.ts';
 import { COLS, RATES, Z } from '../ldpc.ts';
@@ -102,24 +104,50 @@ export class SnowGpuReceiver extends FrontEnd {
     const clock = this.stopwatch();
     const img = this.load(raw);
     clock('load');
-    const found = this.locate();
+    let found = this.locate();
     clock('locate');
     if (!found) {
       this.lock = undefined;
       return nothing;
     }
     const wasLocked = this.lock !== undefined;
+    let look = await this.study(found, img, clock);
+    const right = this.resized(found, look.frames);
+    if (right) look = await this.study((found = right), img, clock);
+    const { warp, amplitude, frames } = look;
+    if (!this.settle(found, warp, frames, wasLocked)) return nothing;
+    report.locked = true;
+    report.pitch = this.cameraPitch(found);
+    report.frames = frames!.filter((f) => f >= 0);
+    const done = this.decode(found.grid, amplitude, frames!, report);
+    clock('submit');
+    return { report: done };
+  }
+
+  /** Straightens the picture, learns the channel, and reads which frames it shows. */
+  private async study(
+    found: Lock,
+    img: LumaImage,
+    clock: (name: string) => void,
+  ): Promise<{ warp: Warp; amplitude: Float32Array; frames: number[] | null }> {
     const { grid } = found;
     const { layout } = grid;
-    // The first look at a picture needs a wider search, and a close-up a finer one: they stay on the processor.
-    const here = found.fresh || found.loose;
+    // The first look at a picture needs a wider search, and one without corners a finer one: they stay
+    // on the processor.
+    const here = found.fresh || found.loose || found.seen.filter(Boolean).length < 3;
     const warp = here ? this.straighten(found) : this.warpOf(found)!;
     this.look(grid, warp);
     clock('warp');
     const picks = this.picksFor(grid);
     const seen = here ? undefined : found.seen;
-    await this.gpu.straighten(img, warp, layout, picks.modules, seen, (samples) =>
-      this.k.f32(picks.from.planes, samples.length).set(samples),
+    await this.gpu.straighten(
+      img,
+      warp,
+      layout,
+      picks.modules,
+      this.share.active,
+      seen,
+      (samples) => this.k.f32(picks.from.planes, samples.length).set(samples),
     );
     clock('straighten');
     const amplitude = this.adapt(found, picks.from);
@@ -137,13 +165,7 @@ export class SnowGpuReceiver extends FrontEnd {
     const soft = k.f32(picks.header, picks.modules.length - picks.pilots);
     const frames = this.readHeaders(grid, amplitude, (h, i) => soft[h * CELL_DATA.length + i]);
     clock('header');
-    if (!this.settle(found, warp, frames, wasLocked)) return nothing;
-    report.locked = true;
-    report.pitch = this.cameraPitch(found);
-    report.frames = frames!.filter((f) => f >= 0);
-    const done = this.decode(grid, amplitude, frames!, report);
-    clock('submit');
-    return { report: done };
+    return { warp, amplitude, frames };
   }
 
   private picksFor(grid: Grid): Picks {
@@ -225,10 +247,12 @@ export class SnowGpuReceiver extends FrontEnd {
     const steps: number[][] = Array.from({ length: depth === 1 ? 3 : 9 }, () => []);
     let signal = 0;
 
-    for (let slot = 0; slot < slots; slot++) {
+    const { slots: inView, active } = this.share;
+    for (const slot of inView) {
       const strength = [0, 0, 0, 0];
       let single = depth === 2 && clean.length < CLEAN_SLOTS;
-      let shows = 0;
+      let shows = 0,
+        whole = true;
       for (let c = 0; c < CELLS_PER_SLOT; c++) {
         const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];
         let best = 0,
@@ -241,10 +265,11 @@ export class SnowGpuReceiver extends FrontEnd {
           if (a > 0) visible++;
           if (a > amplitude[best * cells + cell]) best = p;
         }
+        if (!active[cell]) whole = false;
         if (c === 0) shows = best;
         if (visible !== 1 || best !== shows || amplitude[best * cells + cell] < 0.6) single = false;
       }
-      if (depth === 2) noise[slot] = this.pilotNoise(grid, amplitude, slot);
+      if (depth === 2 || !whole) noise[slot] = this.pilotNoise(grid, amplitude, slot);
       if (single) clean.push([slot, shows]);
 
       const [p, q] = [0, 1, 2, 3]
