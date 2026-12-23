@@ -5,7 +5,7 @@ import {
   CELLS_PER_SLOT,
   PHASES,
   PILOT_OFFSETS,
-  pilotBit,
+  pilotOf,
   type Layout,
 } from '../layout.ts';
 import { LDPC_SHIFTS } from '../ldpc-tables.ts';
@@ -155,7 +155,7 @@ export class SnowGpu {
     this.pipelines = pipelines;
     const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     const store = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    this.camera = device.createBuffer({ size: 32 + 48, usage: uniform });
+    this.camera = device.createBuffer({ size: 32 + 48 + 16, usage: uniform });
     this.bend = device.createBuffer({ size: 80, usage: store | GPUBufferUsage.COPY_SRC });
     this.tune = device.createBuffer({ size: 9 * 16 + 32, usage: uniform });
     this.code = device.createBuffer({ size: CODE_VECTORS * 16, usage: uniform });
@@ -382,6 +382,7 @@ export class SnowGpu {
     ]);
     const h = new Float32Array(cam, 32, 12);
     for (let i = 0; i < 9; i++) h[Math.floor(i / 3) * 4 + (i % 3)] = warp.h[i];
+    new Float32Array(cam, 80, 4).set(warp.window);
     device.queue.writeBuffer(this.camera, 0, cam);
     device.queue.writeBuffer(this.bend, 0, Float32Array.from(warp.bend));
 
@@ -542,7 +543,7 @@ function patchesOf(layout: Layout): Uint32Array {
           if (!hasPilots[cell]) continue;
           PILOT_OFFSETS.forEach(([x, y], p) => {
             let word = (cx * CELL + x) | ((cy * CELL + y) << 14);
-            for (let f = 0; f < PHASES; f++) word |= pilotBit(cell, p, f) << (28 + f);
+            for (let f = 0; f < PHASES; f++) word |= pilotOf(cols, cell, p, f) << (28 + f);
             words.push(word >>> 0);
           });
         }

@@ -2,7 +2,17 @@ import { crc32 } from './crc.ts';
 import { findQuads, trackQuad, type Finder, type View } from './detect.ts';
 import { CRC_BYTES } from './encoder.ts';
 import { GenerationPlan } from './erasure.ts';
-import { homography, solve, Warp } from './geometry.ts';
+import { findFragment, type Fragment } from './fragment.ts';
+import {
+  fitHomography,
+  homography,
+  homographyAt,
+  similarity,
+  solve,
+  Warp,
+  type Move,
+  type Window,
+} from './geometry.ts';
 import { decodeHeader, FRAME_MODULUS, HEADER_CODED_BITS, type FrameHeader } from './header.ts';
 import { Kernel } from './kernel.ts';
 import {
@@ -10,12 +20,13 @@ import {
   CELL_DATA,
   CELLS_PER_SLOT,
   FINDER_CENTER,
+  headerSalt,
   layoutFor,
   MAX_CELLS,
   MIN_CELLS,
   PHASES,
   PILOT_OFFSETS,
-  pilotBit,
+  pilotOf,
   PILOTS_PER_CELL,
   scramble,
   type Layout,
@@ -98,16 +109,25 @@ export interface Grid {
   mean: number;
   power: number;
   taps: number;
-  /** This receiver's share: slots, and the rows of cells (plus one of context) they live in. */
-  firstSlot: number;
-  lastSlot: number;
-  row0: number;
-  row1: number;
-  /** 1 for cells with pilots inside that share. */
-  active: Uint8Array;
-  /** Pilot number (cell * 4 + pilot) and position in the module planes of every active pilot. */
+  /** Pilot number (cell * 4 + pilot) and position in the module planes of every pilot. */
   which: Int32Array;
   at: number;
+  /** Room for some of those positions. */
+  some: number;
+  /** What to do when the whole frame is in view. */
+  whole: Share;
+}
+
+/** What a receiver takes on of a capture: its share of what is in view. */
+export interface Share {
+  slots: number[];
+  /** The rows of cells (plus one of context) they live in. */
+  row0: number;
+  row1: number;
+  /** 1 for cells with pilots that are in view and in those rows. */
+  active: Uint8Array;
+  /** The pilots in them, as indices into `Grid.which`. */
+  chosen: Int32Array;
 }
 
 /** Four-plane samples around a list of modules: the whole picture, or just the parts that matter. */
@@ -126,7 +146,32 @@ export interface Lock {
   bend: Float64Array;
   /** Just found: the bend is only a first guess. */
   fresh?: boolean;
+  /**
+   * No corner in sight: it is followed by its pilots alone. `quad` then says
+   * where the corners would be, and is only good for the part in view.
+   */
+  loose?: boolean;
+  /** Then the bend describes that part only. */
+  window?: Window;
+  /** How it moved last. Hands do not stop and turn at once. */
+  drift?: Move;
 }
+
+/** Cells of a slot that have to be in view for it to be worth a try. */
+const ENOUGH_CELLS = CELLS_PER_SLOT / 2;
+/** Pilots in a group to follow a loose frame by, and how sure of a match to be. Chance gets to about 4. */
+const LEADS = 96;
+const SURE = 4.8;
+/** The same for one that is right next to where it is expected. */
+const LIKELY = 4;
+/** Where to look for those groups, as fractions of the picture. */
+const LEAD_PLACES = [
+  [0.5, 0.5],
+  [0.25, 0.25],
+  [0.75, 0.75],
+  [0.75, 0.25],
+  [0.25, 0.75],
+];
 
 const pitchOf = ({ quad }: Lock): number => quad.reduce((s, f) => s + f.pitch, 0) / 4;
 
@@ -156,6 +201,8 @@ function average({ data, width, height }: LumaImage, n: number): LumaImage {
 export abstract class FrontEnd {
   protected readonly k = new Kernel();
   protected readonly opts: Required<ReceiverOptions>;
+  /** What this capture shows, and which part of it is this receiver's. Set by `look`. */
+  protected share!: Share;
   protected image = { width: 0, height: 0, src: 0, sum: 0, lin: 0 };
   /** One for every size images have come in: the kernel's memory only ever grows. */
   private readonly images = new Map<string, typeof this.image>();
@@ -244,17 +291,34 @@ export abstract class FrontEnd {
     } else if (tried > 0) this.barren++;
   }
 
+  /**
+   * The headers can be read even when the size of the grid was guessed wrong,
+   * and they say how large it is. Returns the lock to try instead, if any.
+   */
+  protected resized(found: Lock, frames: number[] | null): Lock | undefined {
+    const { layout } = found.grid;
+    const { cols, rows } = this.header ?? layout;
+    if (!frames || found.loose || (cols === layout.cols && rows === layout.rows)) return undefined;
+    if (Math.min(cols, rows) < MIN_CELLS || Math.max(cols, rows) > MAX_CELLS) return undefined;
+    return { ...found, grid: this.gridFor(cols, rows), bend: new Float64Array(20), fresh: true };
+  }
+
   /** Keeps or drops the lock after a capture. Returns whether its headers were readable. */
   protected settle(found: Lock, warp: Warp, frames: number[] | null, wasLocked: boolean): boolean {
+    if (found.loose) found = this.rebase(found, warp);
     if (!frames) {
       this.barren++;
       // One unreadable capture (a blink, a smear) is no reason to start over; several are.
       if (!wasLocked || ++this.misses > 8) this.lock = undefined;
       // A fresh look that was no better than the old one changes nothing.
-      else if (!found.fresh) this.lock = { ...found, bend: warp.bend };
+      else if (!found.fresh) this.lock = found.loose ? found : { ...found, bend: warp.bend };
       return false;
     }
     this.misses = 0;
+    if (found.loose) {
+      this.lock = { ...found, fresh: false };
+      return true;
+    }
     // Corners as the pilots see them, so that a predicted corner stays accurate over many captures.
     const xy = new Float64Array(2);
     const c = FINDER_CENTER;
@@ -312,7 +376,7 @@ export abstract class FrontEnd {
     // While tracking, only the rows the frame spans are needed.
     let y0 = 0,
       y1 = h;
-    if (this.lock) {
+    if (this.lock && !this.lock.loose) {
       const ys = this.lock.quad.map((f) => f.y),
         slack = 24 * this.lock.quad[0].pitch;
       y0 = Math.max(0, Math.floor(Math.min(...ys) - slack));
@@ -339,7 +403,7 @@ export abstract class FrontEnd {
     if (!lock) return;
     const s = bin / next;
     const quad = lock.quad.map((f) => ({ ...f, x: f.x * s, y: f.y * s, pitch: f.pitch * s }));
-    this.lock = { ...lock, quad, bend: lock.bend.map((v) => v * s) };
+    this.lock = { ...lock, quad, bend: lock.bend.map((v) => v * s), drift: undefined };
   }
 
   /** Dot size in the camera's own pixels. */
@@ -357,37 +421,23 @@ export abstract class FrontEnd {
         ph = layout.height + 2 * PAD;
       const cells = cols * rows;
       const coordsLen = (Math.ceil(pw / STEP) + 1) * (Math.ceil(ph / STEP) + 1) * 2;
-      const { part, parts } = this.opts;
-      const firstSlot = Math.floor((layout.slots * part) / parts),
-        lastSlot = Math.floor((layout.slots * (part + 1)) / parts);
-      let row0 = rows,
-        row1 = 0;
-      for (let i = firstSlot * CELLS_PER_SLOT; i < lastSlot * CELLS_PER_SLOT; i++) {
-        const r = Math.floor(layout.slotCells[i] / cols);
-        row0 = Math.min(row0, r);
-        row1 = Math.max(row1, r + 1);
-      }
-      row0 = parts === 1 ? 0 : Math.max(0, row0 - 1);
-      row1 = parts === 1 ? rows : Math.min(rows, Math.max(row1, row0 + 2) + 1);
-      const active = layout.hasPilots.map((x, c) => (c >= row0 * cols && c < row1 * cols ? x : 0));
       const which: number[] = [];
-      active.forEach((on, c) => on && which.push(c * 4, c * 4 + 1, c * 4 + 2, c * 4 + 3));
+      layout.hasPilots.forEach((on, c) => {
+        if (on) which.push(c * 4, c * 4 + 1, c * 4 + 2, c * 4 + 3);
+      });
       g = {
         layout,
         pw,
         ph,
-        firstSlot,
-        lastSlot,
-        row0,
-        row1,
-        active,
+        whole: this.shareOf(layout, Int32Array.from(which)),
         pilots: Array.from({ length: PHASES }, (_, p) =>
           Int8Array.from({ length: cells * PILOTS_PER_CELL }, (_, i) =>
-            pilotBit(i >> 2, i & 3, p) ? 1 : -1,
+            pilotOf(cols, i >> 2, i & 3, p) ? 1 : -1,
           ),
         ),
         which: Int32Array.from(which),
         at: k.alloc(which.length * 4),
+        some: k.alloc(which.length * 4),
         planes: this.wholePlanes ? k.alloc(pw * ph * 16) : 0,
         soft: this.wholePlanes ? k.alloc(pw * ph * 4) : 0,
         coords: k.alloc(coordsLen * 4),
@@ -405,6 +455,80 @@ export abstract class FrontEnd {
       this.grids.set(key, g);
     }
     return g;
+  }
+
+  /** This receiver's part of the slots in view, and what it needs to read them. */
+  private shareOf(layout: Layout, which: Int32Array, inView?: Uint8Array): Share {
+    const { cols, rows, slotCells, headerCells, hasPilots } = layout;
+    const { part, parts } = this.opts;
+    const all: number[] = [];
+    for (let slot = 0; slot < layout.slots; slot++) {
+      let n = inView ? 0 : CELLS_PER_SLOT;
+      if (inView)
+        for (let c = 0; c < CELLS_PER_SLOT; c++) n += inView[slotCells[slot * CELLS_PER_SLOT + c]];
+      if (n >= ENOUGH_CELLS) all.push(slot);
+    }
+    const slots = all.slice(
+      Math.floor((all.length * part) / parts),
+      Math.floor((all.length * (part + 1)) / parts),
+    );
+    const rowOf = (cell: number): number => Math.floor(cell / cols);
+    let row0 = 0,
+      row1 = rows;
+    if (parts > 1 || inView) {
+      const wanted = slots.flatMap((s) =>
+        Array.from(slotCells.subarray(s * CELLS_PER_SLOT, (s + 1) * CELLS_PER_SLOT), rowOf),
+      );
+      const headers = Array.from(headerCells)
+        .filter((c) => !inView || inView[c])
+        .map(rowOf);
+      if (wanted.length === 0) wanted.push(headers[0] ?? 0);
+      row0 = Math.max(0, Math.min(...wanted) - 1);
+      row1 = Math.min(rows, Math.max(...wanted) + 2);
+      // Without a header there is no telling which frame this is: reach for the nearest.
+      if (headers.length > 0 && !headers.some((r) => r >= row0 && r < row1)) {
+        const away = (r: number): number => (r < row0 ? row0 - r : r - row1 + 1);
+        const nearest = headers.reduce((a, b) => (away(b) < away(a) ? b : a));
+        row0 = Math.min(row0, nearest);
+        row1 = Math.max(row1, nearest + 1);
+      }
+    }
+    const active = hasPilots.map((on, c) =>
+      c >= row0 * cols && c < row1 * cols && (!inView || inView[c]) ? on : 0,
+    );
+    const chosen: number[] = [];
+    which.forEach((w, i) => active[w >> 2] && chosen.push(i));
+    return { slots, row0, row1, active, chosen: Int32Array.from(chosen) };
+  }
+
+  /** Works out which cells the camera sees, and with that this receiver's share of the capture. */
+  protected look(grid: Grid, warp: Warp): void {
+    const { cols, rows } = grid.layout;
+    const { width, height } = this.image;
+    const xy = new Float64Array(2);
+    const inside = new Uint8Array((cols + 1) * (rows + 1));
+    let all = true;
+    for (let y = 0; y <= rows; y++) {
+      for (let x = 0; x <= cols; x++) {
+        warp.map(x * CELL, y * CELL, xy);
+        const on = xy[0] >= 2 && xy[1] >= 2 && xy[0] <= width - 3 && xy[1] <= height - 3;
+        inside[y * (cols + 1) + x] = +on;
+        all &&= on;
+      }
+    }
+    if (all) {
+      this.share = grid.whole;
+      return;
+    }
+    const inView = new Uint8Array(cols * rows);
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const i = y * (cols + 1) + x;
+        inView[y * cols + x] =
+          inside[i] & inside[i + 1] & inside[i + cols + 1] & inside[i + cols + 2];
+      }
+    }
+    this.share = this.shareOf(grid.layout, grid.which, inView);
   }
 
   // ---------------------------------------------------------------- where is it?
@@ -453,10 +577,29 @@ export abstract class FrontEnd {
       },
     });
     let tracked: Lock | null = null;
-    if (this.lock) {
-      const { quad, seen } = trackQuad(view(), this.lock.quad);
-      if (seen.some(Boolean) || this.misses <= 2) tracked = { ...this.lock, quad, seen };
-      if (tracked && !(this.barren >= this.patience && seen.every(Boolean))) return tracked;
+    const { lock } = this;
+    if (lock) {
+      const { quad, seen } = lock.loose
+        ? { quad: lock.quad, seen: [false, false, false, false] }
+        : trackQuad(view(), lock.quad);
+      // Three corners give away the fourth. With fewer, the pilots know better.
+      const rings = seen.filter(Boolean).length;
+      if (rings > 2) {
+        const moved = quad.map((f, i) => [lock.quad[i].x, lock.quad[i].y, f.x, f.y]);
+        const drift = similarity(
+          moved.filter((_, i) => seen[i]),
+          4 * pitchOf(lock),
+          (p) => p,
+        )!;
+        tracked = { ...lock, quad, seen, drift };
+      } else {
+        tracked = this.follow(lock);
+        if (tracked) tracked = this.regain(tracked, view());
+        // One capture may just be blurred.
+        else if (this.misses < 1 || rings === 2) tracked = { ...lock, quad, seen };
+      }
+      const steady = tracked?.loose || seen.every(Boolean);
+      if (tracked && !(this.barren >= this.patience && steady)) return tracked;
       // The corners are there but nothing can be read. Perhaps this is another sender by now, or the
       // bend went astray: look afresh, less and less often if that does not help either.
       this.barren = 0;
@@ -468,6 +611,17 @@ export abstract class FrontEnd {
       const lock = this.identify(quad);
       if (lock) return lock;
     }
+    const part = findFragment(
+      {
+        width,
+        height,
+        src: k.u8(src, width * height),
+        lin: k.i16(lin, width * height),
+      },
+      this.opts.patient,
+    );
+    const loose = part && this.lockOnto(part);
+    if (loose) return { ...loose, drift: this.driftSince(lock, loose) };
     if (this.opts.patient) {
       // The likeliest corners may still be the wrong ones: try a plain lens on all of them first.
       const quads = findQuads(view(), true);
@@ -478,6 +632,215 @@ export abstract class FrontEnd {
         }
     }
     return tracked;
+  }
+
+  /** A lock from a fragment. The corners are only where they would be if the rest were like it. */
+  private lockOnto({ header, points, pitch }: Fragment): Lock | null {
+    const grid = this.gridFor(header.cols, header.rows);
+    return this.looseLock(grid, points, pitch);
+  }
+
+  private looseLock(grid: Grid, points: number[][], pitch: number): Lock | null {
+    const { width: w, height: h, cols, rows } = grid.layout;
+    const c = FINDER_CENTER;
+    const corners = [
+      [c, c],
+      [w - c, c],
+      [w - c, h - c],
+      [c, h - c],
+    ];
+    const range = (i: number): [number, number] => {
+      const all = points.map((p) => p[i]);
+      return [Math.min(...all) - CELL / 2, Math.max(...all) + CELL / 2];
+    };
+    const [[x0, x1], [y0, y1]] = [range(0), range(1)];
+    const window: Window = [x0, y0, x1, y1];
+    // A small part says little about perspective. If it puts a corner behind the camera, do without.
+    for (const flat of [1e-4, 1e-2, 1e4]) {
+      const H = fitHomography(points, flat);
+      if (!H) return null;
+      const depth = corners.map(([x, y]) => H[6] * x + H[7] * y + H[8]);
+      const near = points.map(([x, y]) => H[6] * x + H[7] * y + H[8]);
+      const typical = near.reduce((s, z) => s + z, 0) / near.length;
+      if (depth.some((z) => z / typical < 0.25)) continue;
+      const quad = corners.map(([mx, my]): Finder => {
+        const [x, y] = homographyAt(H, mx, my);
+        return { x, y, pitch, score: 0 };
+      });
+      const warp = this.warpFor(quad, cols, rows, undefined, window);
+      if (!warp) return null;
+      const xy = new Float64Array(2);
+      warp.fit(
+        points.map(([mx, my, x, y]) => {
+          warp.map(mx, my, xy);
+          return [mx, my, x - xy[0], y - xy[1], 1];
+        }),
+        1e-3,
+      );
+      const seen = [false, false, false, false];
+      return { quad, seen, grid, bend: warp.bend, window, fresh: true, loose: true };
+    }
+    return null;
+  }
+
+  /** How the middle of the picture moved between two locks. */
+  private driftSince(last: Lock | undefined, now: Lock): Move | undefined {
+    if (last?.grid !== now.grid) return undefined;
+    const [from, to] = [this.warpOf(last), this.warpOf(now)];
+    if (!from || !to) return undefined;
+    const [x0, y0, x1, y1] = to.window;
+    const [a, b] = [new Float64Array(2), new Float64Array(2)];
+    const points = [0.3, 0.7].flatMap((v) =>
+      [0.3, 0.7].map((u) => {
+        const m = [x0 + u * (x1 - x0), y0 + v * (y1 - y0)];
+        from.map(m[0], m[1], a);
+        to.map(m[0], m[1], b);
+        return [a[0], a[1], b[0], b[1]];
+      }),
+    );
+    return similarity(points, Infinity, (p) => p) ?? undefined;
+  }
+
+  /** Expresses a loose lock afresh by what is in view now, so that small errors do not add up. */
+  private rebase(lock: Lock, warp: Warp): Lock {
+    const { grid } = lock;
+    const { cols, rows } = grid.layout;
+    const { active } = this.share;
+    const points: number[][] = [];
+    const a = new Float64Array(2),
+      b = new Float64Array(2);
+    let pitch = 0;
+    const step = Math.max(1, Math.floor(Math.sqrt((cols * rows) / 400)));
+    for (let y = 0; y < rows; y += step) {
+      for (let x = 0; x < cols; x += step) {
+        if (!active[y * cols + x]) continue;
+        const mx = (x + 0.5) * CELL,
+          my = (y + 0.5) * CELL;
+        warp.map(mx, my, a);
+        warp.map(mx + 1, my + 1, b);
+        pitch += Math.hypot(b[0] - a[0], b[1] - a[1]) / Math.SQRT2;
+        points.push([mx, my, a[0], a[1]]);
+      }
+    }
+    if (points.length < 12) return { ...lock, bend: warp.bend };
+    const next = this.looseLock(grid, points, pitch / points.length);
+    return next ? { ...next, fresh: lock.fresh, drift: lock.drift } : { ...lock, bend: warp.bend };
+  }
+
+  /**
+   * Finds out how the picture moved since the last capture by its pilots, for
+   * want of corners. A few small groups of them, because zooming and rolling
+   * would blur a large one; together they show that too.
+   */
+  private follow(lock: Lock): Lock | null {
+    const { k } = this;
+    const { grid } = lock;
+    const { layout, pilots } = grid;
+    const { cols, rows } = layout;
+    const { width, height } = this.image;
+    const warp = this.warpOf(lock);
+    if (!warp) return null;
+    const pitch = pitchOf(lock);
+    const xy = new Float64Array(2);
+    const cells: { cell: number; x: number; y: number }[] = [];
+    for (let cell = 0; cell < cols * rows; cell++) {
+      if (!layout.hasPilots[cell]) continue;
+      warp.map(((cell % cols) + 0.5) * CELL, (Math.floor(cell / cols) + 0.5) * CELL, xy);
+      const [x, y] = xy;
+      if (x > 0 && y > 0 && x < width && y < height) cells.push({ cell, x, y });
+    }
+    const n = LEADS;
+    if (cells.length * 4 < n) return null;
+    const groups = LEAD_PLACES.map(([fx, fy]) => {
+      const away = (c: { x: number; y: number }): number =>
+        Math.hypot(c.x - fx * width, c.y - fy * height);
+      const near = [...cells].sort((a, b) => away(a) - away(b)).slice(0, n / 4);
+      const mean = (f: 'x' | 'y'): number => near.reduce((sum, c) => sum + c[f], 0) / near.length;
+      return { near, x: mean('x'), y: mean('y') };
+    });
+    const pxAt = this.scratch,
+      pyAt = pxAt + n * 4,
+      pilAt = pyAt + n * 4,
+      scoreAt = pilAt + n * 16;
+    const px = k.f32(pxAt, n),
+      py = k.f32(pyAt, n),
+      pil = k.f32(pilAt, n * PHASES);
+    /** Looks for each group around where `move` would take it, the surest first. */
+    const search = (move: Move, reach: number, step: number, sure: number, all: boolean) => {
+      const side = 2 * Math.round(reach / step) + 1;
+      const found: number[][] = [];
+      let best = 0;
+      for (const { near, x: cx, y: cy } of groups) {
+        let [x0, y0, x1, y1] = [Infinity, Infinity, 0, 0];
+        for (let i = 0; i < n; i++) {
+          const { cell } = near[i >> 2];
+          const [ox, oy] = PILOT_OFFSETS[i & 3];
+          warp.map((cell % cols) * CELL + ox + 0.5, Math.floor(cell / cols) * CELL + oy + 0.5, xy);
+          const to = move({ x: xy[0], y: xy[1] });
+          px[i] = to.x - 0.5;
+          py[i] = to.y - 0.5;
+          x0 = Math.min(x0, px[i]);
+          y0 = Math.min(y0, py[i]);
+          x1 = Math.max(x1, px[i]);
+          y1 = Math.max(y1, py[i]);
+          for (let f = 0; f < PHASES; f++) pil[i * PHASES + f] = pilots[f][cell * 4 + (i & 3)];
+        }
+        if (!this.wholePlanes && !this.wholeImage) {
+          const [l, t, r, b] = [x0, y0, x1, y1].map(Math.round);
+          this.lightAround(l, t, r, b, (reach * pitch) / 6);
+        }
+        // Steps along the picture's own axes do as well as along the grid's.
+        k.fn.probe(this.image.lin, width, height, pxAt, pyAt, pilAt, n, pitch, 0, 0, pitch, step, side, scoreAt); // prettier-ignore
+        const score = k.f32(scoreAt, side * side);
+        let top = 0;
+        for (let i = 1; i < score.length; i++) if (score[i] > score[top]) top = i;
+        if (score[top] < sure) continue;
+        const { x, y } = move({ x: cx, y: cy });
+        const at = [
+          cx,
+          cy,
+          x + ((top % side) - (side >> 1)) * step * pitch,
+          y + (Math.floor(top / side) - (side >> 1)) * step * pitch,
+        ];
+        if (score[top] > best) found.unshift(at);
+        else found.push(at);
+        best = Math.max(best, score[top]);
+        if (!all) break;
+      }
+      return { found, best };
+    };
+
+    // First where it was heading. If it is not there: all around, perhaps moving in or out.
+    const zoom = (by: number): Move => {
+      return ({ x, y }) => ({ x: width / 2 + (x - width / 2) * by, y: height / 2 + (y - height / 2) * by }); // prettier-ignore
+    };
+    const guesses = [1, 1.05, 0.95].map((by) => ({ move: zoom(by), reach: 24, step: 0.75 }));
+    if (lock.drift) guesses.unshift({ move: lock.drift, reach: 8, step: 0.6 });
+    for (const { move, reach, step } of guesses) {
+      const first = similarity(search(move, reach, step, SURE, reach < 10).found, 2 * pitch, move);
+      // One group is enough to know where to expect the others, and all of them to be exact.
+      const second =
+        first && similarity(search(first, 8, 0.6, LIKELY, true).found, 1.5 * pitch, first);
+      const last = second && search(second, 2, 0.4, LIKELY, true);
+      const drift = last && similarity(last.found, pitch, second);
+      if (!drift || last.best < SURE) continue;
+      const quad = lock.quad.map((f) => ({ ...f, ...drift(f) }));
+      return { ...lock, quad, seen: [false, false, false, false], loose: true, drift };
+    }
+    return null;
+  }
+
+  /** Corners do better than pilots once they are all in view again. */
+  private regain(lock: Lock, view: View): Lock {
+    const { width, height } = this.image;
+    const far = 8 * pitchOf(lock);
+    const inside = ({ x, y }: Finder): boolean =>
+      x > far && y > far && x < width - far && y < height - far;
+    if (!lock.quad.every(inside)) return lock;
+    const { quad, seen } = trackQuad(view, lock.quad);
+    return seen.every(Boolean)
+      ? { quad, seen, grid: lock.grid, bend: new Float64Array(20), fresh: true, drift: lock.drift }
+      : lock;
   }
 
   /**
@@ -494,7 +857,8 @@ export abstract class FrontEnd {
   }
 
   private identifyWith(quad: Finder[], lens: number): Lock | null {
-    let best: { score: number; quad: Finder[]; cols: number; rows: number } | undefined;
+    type Guess = { score: number; quad: Finder[]; cols: number; rows: number };
+    const guesses: Guess[] = [];
     const length = (a: Finder, b: Finder): number =>
       (Math.hypot(a.x - b.x, a.y - b.y) / Math.sqrt(a.pitch * b.pitch) + 2 * FINDER_CENTER) / CELL;
     for (let turn = 0; turn < 4; turn++) {
@@ -513,11 +877,18 @@ export abstract class FrontEnd {
         ) {
           const score = this.cornerScore(q, cols, rows, lens);
           this.debug.scores?.push(score);
-          if (!best || score > best.score) best = { score, quad: q, cols, rows };
+          guesses.push({ score, quad: q, cols, rows });
         }
       }
     }
+    let best = guesses.reduce((a, b) => (b.score > a.score ? b : a), guesses[0]);
     if (!best || best.score < 1.6) return null;
+    // Pilots repeat over short distances, so a wrong size can look right. See more of each corner then.
+    const rivals = guesses.filter((g) => g.score > 0.8 * best.score);
+    if (rivals.length > 1) {
+      for (const g of rivals) g.score = this.cornerScore(g.quad, g.cols, g.rows, lens, 7);
+      best = rivals.reduce((a, b) => (b.score > a.score ? b : a));
+    }
     return {
       quad: best.quad,
       seen: [true, true, true, true],
@@ -587,7 +958,17 @@ export abstract class FrontEnd {
     return warp.bend;
   }
 
-  protected warpFor(quad: Finder[], cols: number, rows: number, bend?: Float64Array): Warp | null {
+  protected warpOf({ quad, grid, bend, window }: Lock): Warp | null {
+    return this.warpFor(quad, grid.layout.cols, grid.layout.rows, bend.slice(), window);
+  }
+
+  protected warpFor(
+    quad: Finder[],
+    cols: number,
+    rows: number,
+    bend?: Float64Array,
+    window?: Window,
+  ): Warp | null {
     const w = cols * CELL,
       h = rows * CELL,
       c = FINDER_CENTER;
@@ -600,10 +981,10 @@ export abstract class FrontEnd {
       ],
       quad,
     );
-    return H && new Warp(H, w, h, bend);
+    return H && new Warp(H, w, h, bend, window);
   }
 
-  private cornerScore(quad: Finder[], cols: number, rows: number, lens: number): number {
+  private cornerScore(quad: Finder[], cols: number, rows: number, lens: number, side = 4): number {
     const map = this.lensMap(quad, cols, rows, lens);
     if (!map) return 0;
     const { width: w, height: h } = this.image;
@@ -616,8 +997,8 @@ export abstract class FrontEnd {
       const corr = new Float64Array(PHASES);
       const values: number[] = [],
         ids: number[] = [];
-      for (let a = 0; a < 4; a++) {
-        for (let b = 0; b < 4; b++) {
+      for (let a = 0; a < side; a++) {
+        for (let b = 0; b < side; b++) {
           if (a + b === 0) continue;
           const cx = right ? cols - 1 - a : a,
             cy = bottom ? rows - 1 - b : b;
@@ -636,7 +1017,7 @@ export abstract class FrontEnd {
       for (let ph = 0; ph < PHASES; ph++) {
         ids.forEach(
           (id, i) =>
-            (corr[ph] += ((values[i] - mean) / sd) * (pilotBit(id >> 2, id & 3, ph) ? 1 : -1)),
+            (corr[ph] += ((values[i] - mean) / sd) * (pilotOf(cols, id >> 2, id & 3, ph) ? 1 : -1)),
         );
       }
       total += Math.max(...corr) / values.length;
@@ -654,23 +1035,30 @@ export abstract class FrontEnd {
     const { layout, pilots } = grid;
     const { width: w, height: h } = this.image;
     const { k } = this;
-    const warp = this.warpFor(lock.quad, layout.cols, layout.rows, lock.bend.slice())!;
+    const warp = this.warpOf(lock)!;
     const { fresh } = lock;
     const B = 4;
     const xy = new Float64Array(2),
       ex = new Float64Array(2),
       ey = new Float64Array(2);
     // Patches near the corners are reliable from the start; the rest follow as the bend is learned.
-    const passes = fresh
+    const passes = lock.loose
       ? [
-          { reach: 1.6, step: 0.4, near: 0.45 },
           { reach: 1.6, step: 0.4, near: 2 },
           { reach: 0.8, step: 0.2, near: 2 },
         ]
-      : [
-          { reach: 0.9, step: 0.3, near: 2 },
-          { reach: 0.4, step: 0.2, near: 2 },
-        ];
+      : fresh
+        ? [
+            { reach: 1.6, step: 0.4, near: 0.45 },
+            { reach: 1.6, step: 0.4, near: 2 },
+            { reach: 0.8, step: 0.2, near: 2 },
+          ]
+        : [
+            { reach: 0.9, step: 0.3, near: 2 },
+            { reach: 0.4, step: 0.2, near: 2 },
+          ];
+    // A close-up shows few of them: let them overlap.
+    const hop = lock.loose ? B / 2 : B;
     const most = B * B * PILOTS_PER_CELL;
     const pxAt = this.scratch,
       pyAt = pxAt + most * 4,
@@ -682,16 +1070,18 @@ export abstract class FrontEnd {
     for (const { reach, step, near } of passes) {
       const side = 2 * Math.round(reach / step) + 1;
       const points: number[][] = [];
-      for (let by = 0; by < layout.rows; by += B) {
-        for (let bx = 0; bx < layout.cols; bx += B) {
-          const mx = Math.min(layout.width, (bx + B / 2) * CELL),
+      for (let by = 0; by < layout.rows; by += hop) {
+        for (let bx = 0; bx < layout.cols; bx += hop) {
+          let mx = Math.min(layout.width, (bx + B / 2) * CELL),
             my = Math.min(layout.height, (by + B / 2) * CELL);
           const cornerDistance = Math.hypot(
             Math.min(mx, layout.width - mx) / layout.width,
             Math.min(my, layout.height - my) / layout.height,
           );
           if (cornerDistance > near) continue;
-          let n = 0;
+          let n = 0,
+            sx = 0,
+            sy = 0;
           for (let cy = by; cy < Math.min(layout.rows, by + B); cy++) {
             for (let cx = bx; cx < Math.min(layout.cols, bx + B); cx++) {
               const cell = cy * layout.cols + cx;
@@ -702,14 +1092,19 @@ export abstract class FrontEnd {
                   cy * CELL + PILOT_OFFSETS[p][1] + 0.5,
                   xy,
                 );
+                if (xy[0] < 1 || xy[1] < 1 || xy[0] > w - 2 || xy[1] > h - 2) continue;
                 px[n] = xy[0] - 0.5;
                 py[n] = xy[1] - 0.5;
                 for (let f = 0; f < PHASES; f++) pil[n * PHASES + f] = pilots[f][cell * 4 + p];
+                sx += cx * CELL + PILOT_OFFSETS[p][0] + 0.5;
+                sy += cy * CELL + PILOT_OFFSETS[p][1] + 0.5;
                 n++;
               }
             }
           }
           if (n < 24) continue;
+          // Of a patch that is partly in view, only that part counts.
+          if (lock.loose) [mx, my] = [sx / n, sy / n];
           warp.map(mx, my, xy);
           warp.map(mx + 1, my, ex);
           warp.map(mx, my + 1, ey);
@@ -735,15 +1130,15 @@ export abstract class FrontEnd {
           let bestAt = 0;
           for (let i = 1; i < score.length; i++) if (score[i] > score[bestAt]) bestAt = i;
           if (score[bestAt] < 3.2) continue;
-          const sx = bestAt % side,
-            sy = Math.floor(bestAt / side);
-          if (sx === 0 || sy === 0 || sx === side - 1 || sy === side - 1) continue;
+          const ix = bestAt % side,
+            iy = Math.floor(bestAt / side);
+          if (ix === 0 || iy === 0 || ix === side - 1 || iy === side - 1) continue;
           const peak = (l: number, m: number, r: number): number =>
             Math.max(-0.5, Math.min(0.5, (l - r) / (2 * (l - 2 * m + r) || -1)));
           const u =
-            (sx - (side >> 1) + peak(score[bestAt - 1], score[bestAt], score[bestAt + 1])) * step;
+            (ix - (side >> 1) + peak(score[bestAt - 1], score[bestAt], score[bestAt + 1])) * step;
           const v =
-            (sy - (side >> 1) + peak(score[bestAt - side], score[bestAt], score[bestAt + side])) *
+            (iy - (side >> 1) + peak(score[bestAt - side], score[bestAt], score[bestAt + side])) *
             step;
           points.push([mx, my, u * jx[0] + v * jy[0], u * jx[1] + v * jy[1], score[bestAt] ** 2]);
         }
@@ -772,7 +1167,7 @@ export abstract class FrontEnd {
 
   /** Box average over neighbouring cells that carry data: along the rows, then across them. */
   protected smooth(grid: Grid, v: Float32Array, r: number): Float32Array {
-    const { active, row0, row1 } = grid;
+    const { active, row0, row1 } = this.share;
     const { cols } = grid.layout;
     const sum = new Float64Array(v.length),
       count = new Uint16Array(v.length),
@@ -809,10 +1204,18 @@ export abstract class FrontEnd {
    */
   protected adapt({ grid, fresh }: Lock, from: Samples): Float32Array {
     const { k } = this;
-    const { layout, pilots, which } = grid;
+    const { layout, pilots } = grid;
     const cells = layout.cols * layout.rows;
     const plane = from.pw * from.ph;
-    const n = which.length;
+    // Only the pilots in view, and in this receiver's rows.
+    const { chosen } = this.share;
+    const n = chosen.length;
+    const which = Int32Array.from(chosen, (i) => grid.which[i]);
+    if (n < grid.which.length) {
+      const all = k.i32(from.at, grid.which.length);
+      k.i32(grid.some, n).set(Int32Array.from(chosen, (i) => all[i]));
+      from = { ...from, at: grid.some };
+    }
     const at = k.i32(from.at, n);
     // First look: the plain average of the four samples inside each pilot module.
     const planes = k.f32(from.planes, plane * 4);
@@ -827,7 +1230,7 @@ export abstract class FrontEnd {
     // The lens hardly changes between captures: start from last time's equalizer when there is one.
     const warm = this.opts.equalize && !fresh && this.misses === 0;
     let amplitude = warm
-      ? this.phaseAmplitudes(grid, this.applyAt(grid, from), 0.08)
+      ? this.phaseAmplitudes(grid, this.applyAt(grid, which, from), 0.08)
       : this.phaseAmplitudes(grid, value, 0.16);
     if (this.opts.equalize) {
       for (let pass = warm ? 1 : 0; pass < 2; pass++) {
@@ -842,7 +1245,7 @@ export abstract class FrontEnd {
           target[i] = total > 0 ? t / total : 0;
         }
         this.train(from, n, taps, warm);
-        const v = this.applyAt(grid, from);
+        const v = this.applyAt(grid, which, from);
         amplitude = this.phaseAmplitudes(grid, v, 0.08);
       }
     } else {
@@ -896,9 +1299,9 @@ export abstract class FrontEnd {
   }
 
   /** Equalizer output at the pilots, stored by pilot number. */
-  private applyAt(grid: Grid, from: Samples): Float32Array {
+  private applyAt(grid: Grid, which: Int32Array, from: Samples): Float32Array {
     const { k } = this;
-    const { which, layout } = grid;
+    const { layout } = grid;
     const n = which.length;
     k.fn.equalizeAt(from.planes, from.pw, from.ph, from.at, n, grid.taps, this.target);
     const v = k.f32(this.target, n);
@@ -910,6 +1313,7 @@ export abstract class FrontEnd {
 
   private phaseAmplitudes(grid: Grid, value: Float32Array, floor: number): Float32Array {
     const { layout, pilots } = grid;
+    const { active } = this.share;
     const cells = layout.cols * layout.rows;
     const out = new Float32Array(PHASES * cells);
     const raw = new Float32Array(cells);
@@ -926,7 +1330,8 @@ export abstract class FrontEnd {
     }
     for (let p = 0; p < PHASES; p++) {
       for (let c = 0; c < cells; c++)
-        if (out[p * cells + c] < Math.max(floor, 0.1 * peak[c])) out[p * cells + c] = 0;
+        if (!active[c] || out[p * cells + c] < Math.max(floor, 0.1 * peak[c]))
+          out[p * cells + c] = 0;
     }
     return out;
   }
@@ -957,7 +1362,7 @@ export abstract class FrontEnd {
         const a = amplitude[p * cells + cell];
         if (a <= 0) continue;
         mask.fill(0);
-        scramble(mask, cell, 0xbeef);
+        scramble(mask, headerSalt(cell % layout.cols, Math.floor(cell / layout.cols)), 0xbeef);
         for (let i = 0; i < CELL_DATA.length; i++) {
           const s = soft(c, i);
           llr[i] += mask[i] ? -a * s : a * s;
@@ -1001,16 +1406,20 @@ export abstract class FrontEnd {
   protected pilotNoise(grid: Grid, amplitude: Float32Array, slot: number): number {
     const { layout, pilots } = grid;
     const cells = layout.cols * layout.rows;
-    let sum = 0;
+    const { active } = this.share;
+    let sum = 0,
+      seen = 0;
     for (let c = 0; c < CELLS_PER_SLOT; c++) {
       const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];
+      if (!active[cell]) continue;
+      seen++;
       for (let i = cell * 4; i < cell * 4 + 4; i++) {
         let v = this.atPilots[i];
         for (let p = 0; p < PHASES; p++) v -= amplitude[p * cells + cell] * pilots[p][i];
         sum += v * v;
       }
     }
-    return Math.max(0.002, sum / (CELLS_PER_SLOT * PILOTS_PER_CELL));
+    return Math.max(0.002, sum / Math.max(1, seen * PILOTS_PER_CELL));
   }
   /** Checks a decoded block's CRC and, if it holds, adds the block to the report. */
   protected verify(

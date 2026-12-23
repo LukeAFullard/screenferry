@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SnowEncoder } from '../src/encoder.ts';
 import { GenerationDecoder, GenerationPlan, makeSymbol, MAX_SOURCE } from '../src/erasure.ts';
-import { decodeHeader, encodeHeader } from '../src/header.ts';
+import { decodeHeader, encodeHeader, HEADER_CODED_BITS } from '../src/header.ts';
 import { CELLS_PER_SLOT, layoutFor, sequenceFor } from '../src/layout.ts';
 import { Ldpc, N } from '../src/ldpc.ts';
 import { xorshift32 } from '../src/prng.ts';
@@ -11,14 +11,22 @@ const uniform = () => rnd() / 2 ** 32;
 const gauss = () => Math.sqrt(-2 * Math.log(1 - uniform())) * Math.cos(2 * Math.PI * uniform());
 
 describe('header', () => {
-  const h = { transferId: 777, frame: 100001, symbols: 25000, rate: 3, depth: 2 };
+  const h = {
+    transferId: 777,
+    frame: 100001,
+    symbols: 25000,
+    rate: 3,
+    depth: 2,
+    cols: 80,
+    rows: 45,
+  };
   it('survives noise as strong as the signal when copies are combined', () => {
     const coded = encodeHeader(h);
     let ok = 0;
     for (let t = 0; t < 30; t++) {
-      const llr = new Float32Array(256);
+      const llr = new Float32Array(HEADER_CODED_BITS);
       for (let c = 0; c < 4; c++)
-        for (let i = 0; i < 256; i++) llr[i] += (coded[i] ? -1 : 1) + 1.4 * gauss();
+        for (let i = 0; i < HEADER_CODED_BITS; i++) llr[i] += (coded[i] ? -1 : 1) + 1.4 * gauss();
       const d = decodeHeader(llr);
       if (d) {
         expect(d).toEqual(h);
@@ -29,7 +37,7 @@ describe('header', () => {
   });
   it('rejects pure noise', () => {
     for (let t = 0; t < 50; t++)
-      expect(decodeHeader(Float32Array.from({ length: 256 }, gauss))).toBeNull();
+      expect(decodeHeader(Float32Array.from({ length: 252 }, gauss))).toBeNull();
   });
 });
 

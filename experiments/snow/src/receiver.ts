@@ -98,34 +98,18 @@ export class SnowReceiver extends FrontEnd {
     const clock = this.stopwatch();
     this.load(img);
     clock('load');
-    const found = this.locate();
+    let found = this.locate();
     clock('locate');
     if (!found) {
       this.lock = undefined;
       return report;
     }
     const wasLocked = this.lock !== undefined;
+    let look = this.study(found, clock);
+    const right = this.resized(found, look.frames);
+    if (right) look = this.study((found = right), clock);
     const { grid } = found;
-    const warp = this.straighten(found);
-    clock('warp');
-    this.rectify(grid, warp);
-    clock('rectify');
-    const amplitude = this.learnChannel(found);
-    clock('equalize');
-    this.debug = {
-      ...this.debug,
-      warp,
-      pw: grid.pw,
-      amplitude,
-      phases: [],
-      soft: this.k.f32(grid.soft, grid.pw * grid.ph),
-    };
-    const soft = this.k.f32(grid.soft, grid.pw * grid.ph);
-    const frames = this.readHeaders(grid, amplitude, (h, i) => {
-      const at = this.origin(grid, grid.layout.headerCells[h]);
-      return soft[at + (CELL_DATA[i] >> 4) * grid.pw + (CELL_DATA[i] & 15)];
-    });
-    clock('header');
+    const { warp, amplitude, frames } = look;
     if (!this.settle(found, warp, frames, wasLocked)) return report;
     report.locked = true;
     report.pitch = this.cameraPitch(found);
@@ -136,11 +120,35 @@ export class SnowReceiver extends FrontEnd {
     return report;
   }
 
+  /** Everything up to the headers, which say which frames these are. */
+  private study(
+    found: Lock,
+    clock: (name: string) => void,
+  ): { warp: Warp; amplitude: Float32Array; frames: number[] | null } {
+    const { grid } = found;
+    const warp = this.straighten(found);
+    this.look(grid, warp);
+    clock('warp');
+    this.rectify(grid, warp);
+    clock('rectify');
+    const amplitude = this.learnChannel(found);
+    clock('equalize');
+    const soft = this.k.f32(grid.soft, grid.pw * grid.ph);
+    this.debug = { ...this.debug, warp, pw: grid.pw, amplitude, phases: [], soft };
+    const frames = this.readHeaders(grid, amplitude, (h, i) => {
+      const at = this.origin(grid, grid.layout.headerCells[h]);
+      return soft[at + (CELL_DATA[i] >> 4) * grid.pw + (CELL_DATA[i] & 15)];
+    });
+    clock('header');
+    return { warp, amplitude, frames };
+  }
+
   private rectify(grid: Grid, warp: Warp): void {
     const { k } = this;
     const { pw, ph, layout } = grid;
-    const y0 = grid.row0 * CELL,
-      y1 = grid.row1 * CELL + 2 * PAD;
+    const { row0, row1 } = this.share;
+    const y0 = row0 * CELL,
+      y1 = row1 * CELL + 2 * PAD;
     const gw = Math.ceil(pw / STEP) + 1,
       gh = Math.ceil(ph / STEP) + 1;
     const coords = k.f32(grid.coords, gw * gh * 2);
@@ -167,24 +175,14 @@ export class SnowReceiver extends FrontEnd {
     );
     // Flatten lighting: every neighbourhood of random data has the same true mean and contrast.
     const cells = layout.cols * layout.rows;
-    k.fn.cellStats(
-      grid.planes,
-      pw,
-      ph,
-      PAD,
-      layout.cols,
-      grid.row0,
-      grid.row1,
-      grid.mean,
-      grid.power,
-    );
+    k.fn.cellStats(grid.planes, pw, ph, PAD, layout.cols, row0, row1, grid.mean, grid.power);
     const mean = k.f32(grid.mean, cells),
       power = k.f32(grid.power, cells);
     const m = this.smooth(grid, mean, 1),
       q = this.smooth(grid, power, 1);
     // Rows just outside this receiver's band repeat its edge, since interpolation reaches for them.
     for (let y = 0; y < layout.rows; y++) {
-      const from = Math.max(grid.row0, Math.min(grid.row1 - 1, y)) * layout.cols;
+      const from = Math.max(row0, Math.min(row1 - 1, y)) * layout.cols;
       for (let x = 0; x < layout.cols; x++) {
         const i = y * layout.cols + x,
           j = from + x;
@@ -211,15 +209,16 @@ export class SnowReceiver extends FrontEnd {
 
   private learnChannel(found: Lock): Float32Array {
     const { grid } = found;
+    const { row0, row1 } = this.share;
     const amplitude = this.adapt(found, grid);
     this.k.fn.equalize(
       grid.planes,
       grid.pw,
       grid.ph,
       PAD,
-      grid.row0 * CELL + PAD,
+      row0 * CELL + PAD,
       grid.pw - PAD,
-      grid.row1 * CELL + PAD,
+      row1 * CELL + PAD,
       grid.taps,
       grid.soft,
     );
@@ -248,12 +247,15 @@ export class SnowReceiver extends FrontEnd {
     let noiseSum = 0,
       signalSum = 0;
     if (depth === 2) this.learnGreys(grid, amplitude);
-    for (let slot = grid.firstSlot; slot < grid.lastSlot; slot++) {
-      let signal = 0;
+    const { slots, active } = this.share;
+    for (const slot of slots) {
+      let signal = 0,
+        whole = true;
       const strength = [0, 0, 0, 0];
       for (let c = 0; c < CELLS_PER_SLOT; c++) {
         const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];
         origins[c] = this.origin(grid, cell);
+        if (!active[cell]) whole = false;
         for (let p = 0; p < PHASES; p++) {
           const a = amplitude[p * cells + cell];
           amp[p][c] = a;
@@ -269,7 +271,9 @@ export class SnowReceiver extends FrontEnd {
         this.slot.values,
       );
       const noise =
-        depth === 1 ? Math.max(0.004, power - signal) : this.pilotNoise(grid, amplitude, slot);
+        depth === 1 && whole
+          ? Math.max(0.004, power - signal)
+          : this.pilotNoise(grid, amplitude, slot);
       noiseSum += noise;
       signalSum += signal;
 
@@ -323,7 +327,8 @@ export class SnowReceiver extends FrontEnd {
       levels.set(now.levels);
       stats.fill(0);
       let used = 0;
-      for (let slot = grid.firstSlot; slot < grid.lastSlot && used < 12; slot++) {
+      for (const slot of this.share.slots) {
+        if (used === 12) break;
         let clean = true;
         for (let c = 0; c < CELLS_PER_SLOT; c++) {
           const cell = layout.slotCells[slot * CELLS_PER_SLOT + c];

@@ -11,6 +11,9 @@ import { hash32, permutation } from './prng.ts';
  * Every cell also has 4 known "pilot" modules. Their values depend on the frame
  * counter mod 4, which is what lets the receiver tell, for each patch of the
  * image, which frame it is looking at and how much of the next one has bled in.
+ *
+ * Neither the pilots nor the main header cells depend on the size of the grid:
+ * any fragment of a frame says by itself which part it is, and what of.
  */
 export const CELL = 16;
 export const PILOTS_PER_CELL = 4;
@@ -43,10 +46,40 @@ export const CELL_DATA: Uint8Array = (() => {
   return Uint8Array.from(order, (i) => flat[i]);
 })();
 
-/** The known pilot value (0 = black, 1 = white) for a cell, pilot and frame phase. */
-export function pilotBit(cell: number, pilot: number, phase: number): number {
-  return (hash32(cell, pilot, phase + 77) >>> 7) & 1;
+/** Pilots each way across the largest grid. */
+export const MAX_PILOTS = 2 * MAX_CELLS;
+/**
+ * Two sequences in which any 16 consecutive values, read in either direction,
+ * occur only once. The seed is the best of 200 000 tried.
+ */
+const sequence = (which: number): Uint8Array =>
+  Uint8Array.from({ length: MAX_PILOTS }, (_, i) => (hash32(i, 177465, which) >>> 9) & 1);
+export const ACROSS = sequence(1);
+export const DOWN = sequence(2);
+
+/**
+ * The known value (0 = black, 1 = white) of the pilot in column `u` and row `v`
+ * of all pilots. It is a product of one value for the column and one for the
+ * row, which makes places easy to recognise. The four phases flip every other
+ * column, row or both: within any cell they cancel out against each other, and
+ * two consecutive ones mixed together are still such a product.
+ */
+export function pilotBit(u: number, v: number, phase: number): number {
+  const column = phase === 1 || phase === 2 ? u : 0;
+  const row = phase >= 2 ? v : 0;
+  return (ACROSS[u] ^ DOWN[v] ^ column ^ row) & 1;
 }
+/** The same by cell, and pilot within it. */
+export const pilotOf = (cols: number, cell: number, pilot: number, phase: number): number =>
+  pilotBit(2 * (cell % cols) + (pilot & 1), 2 * Math.floor(cell / cols) + (pilot >> 1), phase);
+
+/** Header cells are at most this far apart, so a view of 8 x 8 cells always has one. */
+const HEADER_EVERY = 8;
+/** Whether there is a header at a place, whatever the size of the grid. */
+export const isHeaderPlace = (cx: number, cy: number): boolean =>
+  cy % HEADER_EVERY === 3 && (cx + (Math.floor(cy / HEADER_EVERY) & 1) * 4) % HEADER_EVERY === 3;
+/** What scrambles the header at a place, so that copies differ and a wrong guess of the place shows. */
+export const headerSalt = (cx: number, cy: number): number => cy * 256 + cx;
 
 export interface Layout {
   cols: number;
@@ -74,17 +107,20 @@ export function layoutFor(cols: number, rows: number): Layout {
   const kind = new Uint8Array(cellCount); // 0 data, 1 finder, 2 header
   kind[0] = kind[cols - 1] = kind[(rows - 1) * cols] = kind[cellCount - 1] = 1;
 
-  // Header copies on a staggered lattice, so a torn frame shows whole headers on both sides.
-  const across = cellCount >= 400 ? 3 : 2;
+  // Header copies are staggered, so a torn frame shows whole headers on both sides.
   const headerCells: number[] = [];
-  for (let r = 0; r < 4; r++) {
-    for (let c = 0; c < across; c++) {
-      const fx = (c + (r & 1 ? 0.7 : 0.3)) / across;
-      const cell = Math.floor(((r + 0.5) / 4) * rows) * cols + Math.floor(fx * cols);
-      if (kind[cell] === 0) {
-        kind[cell] = 2;
-        headerCells.push(cell);
-      }
+  const addHeader = (cell: number): void => {
+    if (kind[cell] !== 0) return;
+    kind[cell] = 2;
+    headerCells.push(cell);
+  };
+  for (let cell = 0; cell < cellCount; cell++)
+    if (isHeaderPlace(cell % cols, Math.floor(cell / cols))) addHeader(cell);
+  // Small grids get some more, which only those who know the size can find.
+  for (let r = 0; r < 4 && cellCount < 600; r++) {
+    for (let c = 0; c < 2; c++) {
+      const fx = (c + (r & 1 ? 0.7 : 0.3)) / 2;
+      addHeader(Math.floor(((r + 0.5) / 4) * rows) * cols + Math.floor(fx * cols));
     }
   }
 

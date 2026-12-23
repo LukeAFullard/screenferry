@@ -111,13 +111,13 @@ export class SnowGpuReceiver extends FrontEnd {
     const wasLocked = this.lock !== undefined;
     const { grid } = found;
     const { layout } = grid;
-    // The first look at a picture needs a wider search, which stays on the processor.
-    const warp = found.fresh
-      ? this.straighten(found)
-      : this.warpFor(found.quad, layout.cols, layout.rows, found.bend.slice())!;
+    // The first look at a picture needs a wider search, and a close-up a finer one: they stay on the processor.
+    const here = found.fresh || found.loose;
+    const warp = here ? this.straighten(found) : this.warpOf(found)!;
+    this.look(grid, warp);
     clock('warp');
     const picks = this.picksFor(grid);
-    const seen = found.fresh ? undefined : found.seen;
+    const seen = here ? undefined : found.seen;
     await this.gpu.straighten(img, warp, layout, picks.modules, seen, (samples) =>
       this.k.f32(picks.from.planes, samples.length).set(samples),
     );
