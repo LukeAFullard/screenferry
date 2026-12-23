@@ -75,6 +75,7 @@ const LINKS: Record<string, Link> = {
   'frames mixed by a slow camera': { bytes: 12_000, camera: { displayFps: 60, cameraFps: 29 } },
   'a barrel lens': { bytes: 6_000, camera: { lens: 0.03 } },
   'a pincushion lens': { bytes: 6_000, camera: { lens: -0.02 } },
+  'large dots': { bytes: 6_000, cols: 10, rows: 8, camera: { width: 1920, height: 1080 } },
   'a covered corner': {
     bytes: 15_000,
     spoil: ({ data, width, height }, k) => {

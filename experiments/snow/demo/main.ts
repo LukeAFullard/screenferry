@@ -1,25 +1,16 @@
 import { Camera } from '../../../src/scan/camera';
-import { SnowAssembler } from '../src/assembler.ts';
 import { SnowEncoder, symbolBytes } from '../src/encoder.ts';
 import { packFile, unpackFile } from '../src/file.ts';
 import { CELL, layoutFor, MARGIN } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
 import type { LumaImage } from '../src/receiver.ts';
+import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
 import { fitScreen, type Fit } from './fit.ts';
+import { Intake, toLuma } from './intake.ts';
+import { openMaker } from './make.ts';
 import { DecodePool, FrameQueue, Unavailable, type Capture, type Chip } from './pools.ts';
 
-const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
-const kb = (bytes: number): string =>
-  bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
-const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const nextPaint = (): Promise<number> => new Promise((r) => requestAnimationFrame(r));
-
-/** Uniform random bytes: a file that no compression can flatter. */
-function randomFile(bytes: number): File {
-  const data = new Uint8Array(bytes);
-  for (let i = 0; i < bytes; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
-  return new File([data], 'snow-sample.bin', { type: 'application/octet-stream' });
-}
 
 // ---------------------------------------------------------------- tabs
 
@@ -30,6 +21,7 @@ function open(name: string): void {
     t.setAttribute('aria-selected', String(on));
     $(t.dataset.tab!).hidden = !on;
   }
+  if (name === 'make') openMaker();
   if (name !== 'receive') scan?.stop();
   else if (chipWanted() === 'auto') void race(); // so that it is over by the time the camera starts
 }
@@ -52,16 +44,6 @@ const SHADES = [
   { name: 'Black and white', value: 1, note: 'Start here' },
   { name: 'Four greys', value: 2, note: 'Twice the data, needs a clean view' },
 ];
-function choices(id: string, list: typeof SIZES, first: number): void {
-  $(id).innerHTML = list
-    .map(
-      (c, i) =>
-        `<label><input type="radio" name="${id}" value="${c.value}" ${i === first ? 'checked' : ''}/><b>${c.name}</b><span>${c.note}</span></label>`,
-    )
-    .join('');
-}
-const picked = (id: string): number =>
-  +document.querySelector<HTMLInputElement>(`[name=${id}]:checked`)!.value;
 choices('density', SIZES, 1);
 choices('depth', SHADES, 0);
 
@@ -74,8 +56,8 @@ interface Look {
   fps: number;
 }
 function look(): Look {
-  const cells = picked('density');
-  const depth = picked('depth') as 1 | 2;
+  const cells = +picked('density');
+  const depth = +picked('depth') as 1 | 2;
   // The sturdiest look also spends more on error correction.
   const rate = cells < 16 && depth === 1 ? 1 : 3;
   return { cells, depth, rate, fps: +$<HTMLSelectElement>('fps').value };
@@ -183,63 +165,6 @@ async function show(): Promise<void> {
 $('show').onclick = () => void show();
 
 // ---------------------------------------------------------------- receive
-
-/** Feeds captures through the workers and rebuilds the payload. */
-class Intake {
-  readonly assembler = new SnowAssembler();
-  pool: DecodePool;
-  readonly totals = { captures: 0, locked: 0, tried: 0, decoded: 0, ms: 0 };
-  private readonly finished = new Set<number>();
-  private readonly known: { generation: number; id: number }[] = [];
-  /** When the first and the latest piece arrived. */
-  first = 0;
-  last = 0;
-
-  constructor(pool: DecodePool) {
-    this.pool = pool;
-  }
-
-  /** Carries on with another pool, from what has arrived so far. */
-  switchTo(pool: DecodePool): void {
-    this.pool.stop();
-    this.pool = pool;
-    pool.markDone(this.known);
-  }
-
-  async read(image: LumaImage): Promise<Capture> {
-    const c = await this.pool.read(image);
-    const { totals } = this;
-    totals.captures++;
-    totals.ms += c.ms;
-    if (c.locked) totals.locked++;
-    totals.tried += c.tried;
-    totals.decoded += c.decoded;
-    const done: { generation: number; id: number }[] = [];
-    for (const s of c.symbols) {
-      if (this.assembler.complete) break;
-      this.assembler.add(s);
-      done.push({ generation: s.generation, id: s.id });
-      if (!this.assembler.finished(s.generation) || this.finished.has(s.generation)) continue;
-      this.finished.add(s.generation);
-      for (let id = 0; id < 256; id++) done.push({ generation: s.generation, id });
-    }
-    if (done.length > 0) {
-      this.first ||= performance.now();
-      this.last = performance.now();
-      this.known.push(...done);
-      this.pool.markDone(done);
-    }
-    return c;
-  }
-}
-
-/** Luma of an RGBA picture, for browsers that will not hand over the camera's own. */
-function toLuma({ data, width, height }: ImageData): LumaImage {
-  const luma = new Uint8Array(width * height);
-  for (let i = 0, p = 0; i < luma.length; i++, p += 4)
-    luma[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
-  return { data: luma, width, height };
-}
 
 function advise(c: Capture): string {
   if (!c.locked) return 'Looking for the static. Fill the view with it, all four corners visible.';
@@ -421,26 +346,9 @@ $('copy').onclick = () =>
       () => ($('copy').textContent = 'Copying is blocked here'),
     );
 
-interface Downloads {
-  save(file: { filename: string; data: Blob }): Promise<unknown>;
-}
-/** Where the page is hosted in a frame that blocks plain downloads, the host offers its own. */
-const host = (window as { claude?: { use?(name: string): Promise<unknown> } }).claude;
-$('save').onclick = async () => {
-  if (!received) return;
-  const downloads = (await host?.use?.('downloads')) as Downloads | null | undefined;
-  if (downloads) {
-    await downloads
-      .save({ filename: received.name, data: received })
-      .catch((e) => ($('status').textContent = `Not saved: ${message(e)}`));
-    return;
-  }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(received);
-  a.download = received.name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-};
+$('save').onclick = () =>
+  received &&
+  saveFile(received).catch((e) => ($('status').textContent = `Not saved: ${message(e)}`));
 
 // ---------------------------------------------------------------- check
 

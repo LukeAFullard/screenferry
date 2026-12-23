@@ -5,7 +5,7 @@
     <title>Snow file transfer</title>
     <meta
       name="claude:search"
-      content="Sends a file from one screen to another device's camera as fast black-and-white static, with no network. Pick a file and show it on one device, scan it with the camera on the other, or run a check with no camera. White page with a band of TV snow; also called optical file transfer, animated barcode or screen-to-camera transfer."
+      content="Sends a file from one screen to another device's camera as fast black-and-white static, with no network. Pick a file and show it on one device, scan it with the camera on the other, put a file inside a video clip, or run a check with no camera. White page with a band of TV snow; also called optical file transfer, animated barcode or screen-to-camera transfer."
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <style>
@@ -74,7 +74,7 @@
       }
       nav {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         margin: 24px 0;
         background: var(--field);
       }
@@ -239,6 +239,12 @@
         position: absolute;
         image-rendering: pixelated;
       }
+      #preview {
+        display: block;
+        max-width: 100%;
+        max-height: 62vh;
+        margin-bottom: 16px;
+      }
       [hidden] {
         display: none !important;
       }
@@ -255,6 +261,7 @@
       <nav role="tablist">
         <button role="tab" data-tab="send" aria-selected="true">Send</button>
         <button role="tab" data-tab="receive" aria-selected="false">Receive</button>
+        <button role="tab" data-tab="make" aria-selected="false">Video</button>
         <button role="tab" data-tab="check" aria-selected="false">Check</button>
       </nav>
     </header>
@@ -325,6 +332,41 @@
           Hold a phone sideways for a wide screen. Keep all four corner rings in view.
         </p>
         <button id="copy" hidden>Copy these numbers</button>
+      </section>
+
+      <section id="make" hidden>
+        <p>
+          Put a file inside a video. Whoever films the screen while it plays, with this page open on
+          Receive, gets the file. The video is made on this device and not sent anywhere.
+        </p>
+        <span class="label" id="clip-label">Video</span>
+        <div class="row">
+          <input type="file" id="clip" accept="video/*" aria-labelledby="clip-label" />
+        </div>
+        <p id="clip-chosen" class="soft"></p>
+        <span class="label" id="inside-label">File to put inside</span>
+        <div class="row">
+          <input type="file" id="inside" aria-labelledby="inside-label" />
+        </div>
+        <p id="inside-chosen" class="soft"></p>
+        <fieldset>
+          <legend>Look</legend>
+          <div class="choices" id="look"></div>
+        </fieldset>
+        <canvas id="preview" role="img" aria-label="How the video will look"></canvas>
+        <p id="room"></p>
+        <p class="warning">
+          <b>Flicker warning.</b> The video will contain fast-changing static. Say so wherever you
+          show it, and keep it away from anyone sensitive to flashing light.
+        </p>
+        <div class="row">
+          <button class="go" id="build">Make video</button>
+          <button id="cancel" hidden>Cancel</button>
+          <button class="go" id="keep" hidden>Save video</button>
+        </div>
+        <div class="bar" id="making" hidden><div id="made"></div></div>
+        <p id="outcome" aria-live="polite"></p>
+        <video id="finished" controls loop playsinline hidden></video>
       </section>
 
       <section id="check" hidden>

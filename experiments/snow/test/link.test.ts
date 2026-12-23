@@ -48,7 +48,8 @@ function send({ bytes, cols = 16, rows = 9, depth = 1, parts = 1, receiver, came
   return captures;
 }
 
-describe('screen to camera', () => {
+// Simulating a camera takes seconds of processor time, and more on a busy machine.
+describe('screen to camera', { timeout: 30_000 }, () => {
   it('delivers a file in black and white', () => {
     expect(send({ bytes: 15_000 })).toBeLessThan(10);
   });
@@ -61,6 +62,10 @@ describe('screen to camera', () => {
   it('locks on through a strongly curved lens', () => {
     send({ bytes: 6_000, camera: { lens: 0.03 } });
     send({ bytes: 6_000, camera: { lens: -0.02 } });
+  });
+  it('reads dots that are large in the picture', () => {
+    const camera = { width: 1200, height: 1080, oversample: 1 };
+    expect(send({ bytes: 4_000, cols: 8, rows: 8, camera })).toBeLessThan(10);
   });
   it('shares the work between receivers', () => {
     send({ bytes: 15_000, parts: 3 });

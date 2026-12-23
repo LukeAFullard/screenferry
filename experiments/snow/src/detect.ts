@@ -68,7 +68,7 @@ function refine(view: View, f: Finder): Finder | null {
   return { x: x + 0.5, y: y + 0.5, pitch: pitch * 1.075, score: f.score };
 }
 
-const SCALES = [1.5, 1.8, 2.2, 2.7, 3.3, 4, 4.9, 6];
+const SCALES = [1.5, 1.8, 2.2, 2.7, 3.3, 4, 4.9, 6, 7.4, 9.1, 11.2, 13.8, 17];
 
 function search(
   view: View,
