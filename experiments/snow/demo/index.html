@@ -253,6 +253,16 @@
         position: absolute;
         image-rendering: pixelated;
       }
+      input[type='checkbox'] {
+        width: 22px;
+        height: 22px;
+        margin: 0;
+        accent-color: var(--accent);
+      }
+      #footage {
+        margin-top: 32px;
+      }
+      #sheet,
       #preview {
         display: block;
         max-width: 100%;
@@ -342,6 +352,10 @@
               <option value="cpu">the processor</option>
             </select>
           </span>
+          <label class="pair">
+            <input type="checkbox" id="film" />
+            Keep test footage
+          </label>
         </div>
         <p id="status" aria-live="polite">Hold this device so the static fills its view.</p>
         <div class="bar"><div id="progress"></div></div>
@@ -353,6 +367,12 @@
           hold a phone sideways for a wide screen.
         </p>
         <button id="copy" hidden>Copy these numbers</button>
+        <div id="footage" hidden>
+          <h2>Test footage</h2>
+          <p id="footage-note" aria-live="polite"></p>
+          <canvas id="sheet" role="img" aria-label="The pictures that were kept"></canvas>
+          <button class="go" id="keep-footage">Save footage</button>
+        </div>
       </section>
 
       <section id="make" hidden>

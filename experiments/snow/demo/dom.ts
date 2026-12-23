@@ -5,13 +5,6 @@ export const kb = (bytes: number): string =>
   bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
 export const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** Uniform random bytes: a file that no compression can flatter. */
-export function randomFile(bytes: number): File {
-  const data = new Uint8Array(bytes);
-  for (let i = 0; i < bytes; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
-  return new File([data], 'snow-sample.bin', { type: 'application/octet-stream' });
-}
-
 export function choices(
   id: string,
   list: { name: string; value: string | number; note: string }[],

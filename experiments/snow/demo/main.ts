@@ -6,13 +6,15 @@ import { CELL, layoutFor } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
 import { xorshift32 } from '../src/prng.ts';
 import type { LumaImage } from '../src/receiver.ts';
-import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
+import { $, choices, kb, message, picked, saveFile } from './dom.ts';
 import { fitScreen, type Fit } from './fit.ts';
+import { cameraFacts, drawSheet, Footage, packFootage } from './footage.ts';
 import { Intake, toLuma } from './intake.ts';
 import { openMaker } from './make.ts';
 import { advisePhoto, openPhoto, readPhoto } from './photo.ts';
 import type { EncodedFrame } from './encode-worker.ts';
 import { DecodePool, FrameQueue, Unavailable, type Capture, type Chip } from './pools.ts';
+import { MOVING_SAMPLE_BYTES, sampleFile } from './sample.ts';
 import { setStage } from './stage.ts';
 import { planStill, SAMPLE_BYTES, type StillPlan } from './still.ts';
 
@@ -77,8 +79,8 @@ const bytesPerSecond = (fit: Fit, { rate, depth, fps }: Look): number =>
   layoutFor(fit.cols, fit.rows).slots * symbolBytes(new Ldpc(rate)) * depth * fps;
 
 const isStill = (): boolean => picked('way') === 'still';
-const sample = randomFile(1_000_000);
-const smallSample = randomFile(SAMPLE_BYTES);
+const sample = sampleFile(MOVING_SAMPLE_BYTES);
+const smallSample = sampleFile(SAMPLE_BYTES);
 const toSend = (): File => chosen ?? (isStill() ? smallSample : sample);
 /** More pictures than anyone wants to photograph. */
 const MOST_PICTURES = 40;
@@ -337,6 +339,18 @@ async function receive(): Promise<void> {
   let started = 0;
   let over = false;
   let dropped = 0;
+  const reel = $<HTMLInputElement>('film').checked ? new Footage() : undefined;
+  let facts: Record<string, unknown> = {};
+  /** The file may be here before there are enough pictures of it. */
+  let patience = Infinity;
+  const wanting = (): boolean => {
+    if (!intake?.assembler.complete) return true;
+    patience = Math.min(patience, performance.now() + EXTRA_MS);
+    return reel !== undefined && !reel.enough && performance.now() < patience;
+  };
+  clearFootage();
+  numbers = [];
+  showNumbers();
   let recent: { at: number; bytes: number; c: Capture }[] = [];
 
   const update = (intake: Intake, c: Capture): void => {
@@ -356,6 +370,8 @@ async function receive(): Promise<void> {
             }
           : { ...c, locked: false },
       );
+    else if (on && reel)
+      status.textContent = 'The file is here. Hold still for a few more pictures.';
     $('progress').style.width = `${assembler.progress * 100}%`;
     const seconds = (now - recent[0].at) / 1000 || 1;
     const size = camera.resolution;
@@ -391,14 +407,16 @@ async function receive(): Promise<void> {
     await track
       ?.applyConstraints({ ...track.getConstraints(), frameRate: { ideal } })
       .catch(() => {});
+    facts = cameraFacts(track);
     const fail = (m: string): void => {
       failure = m;
       on = false;
     };
     intake = await openIntake(() => (status.textContent = 'Getting ready.'), fail);
     started = performance.now();
-    while (on && !intake.assembler.complete) {
+    while (on && wanting()) {
       let image: LumaImage | undefined = await camera.grabLumaFrame();
+      const copied = !image;
       if (!image) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 100);
@@ -416,8 +434,12 @@ async function receive(): Promise<void> {
         dropped++;
         continue;
       }
-      const reader = intake;
-      void reader.read(image).then((c) => over || update(reader, c));
+      const [reader, picture, at] = [intake, image, performance.now()];
+      void reader.read(image).then((c) => {
+        if (over) return;
+        reel?.add({ image: picture, at, copied, c });
+        update(reader, c);
+      });
     }
     if (failure) throw new Error(failure);
     if (intake.assembler.complete) {
@@ -438,9 +460,55 @@ async function receive(): Promise<void> {
     scan = undefined;
     $('view').hidden = true;
     $('camera').textContent = 'Start camera';
+    $('copy').hidden = numbers.length === 0;
+    if (reel && started > 0)
+      await offerFootage(reel, facts).catch((e) => sayFootage(`Not kept: ${message(e)}`));
   }
 }
 let numbers: string[][] = [];
+
+/** How long to go on after the file is whole, for pictures to keep. */
+const EXTRA_MS = 3000;
+let footage: File | undefined;
+/** Grows with every start of the camera, so that late pictures do not turn up in the next lot. */
+let take = 0;
+
+function clearFootage(): void {
+  take++;
+  footage = undefined;
+  $('footage').hidden = true;
+}
+function sayFootage(text: string): void {
+  $('footage').hidden = false;
+  $('footage-note').textContent = text;
+  $('sheet').hidden = $('keep-footage').hidden = !footage;
+}
+/** Shows the pictures that were kept, and offers them as one file. */
+async function offerFootage(reel: Footage, camera: Record<string, unknown>): Promise<void> {
+  const mine = take;
+  const { shots } = reel;
+  if (shots.length === 0)
+    return sayFootage('No pictures were kept: the camera did not run long enough.');
+  sayFootage('Packing the pictures.');
+  const file = await packFootage(shots, {
+    browser: navigator.userAgent,
+    camera,
+    numbers: Object.fromEntries(numbers),
+    note: $('chip-note').textContent,
+  });
+  if (mine !== take) return;
+  footage = file;
+  drawSheet($<HTMLCanvasElement>('sheet'), shots);
+  const count = `${shots.length} picture${shots.length > 1 ? 's' : ''}, ${kb(file.size)}.`;
+  const found = shots.some((s) => s.c.locked);
+  sayFootage(
+    `${count} ${found ? '' : 'The static was not found in them, and they may show why. '}` +
+      'They show all the camera saw, so look through them first. Whoever has them may be able to ' +
+      'read parts of the file. They stay on this device until you save them and pass them on.',
+  );
+}
+$('keep-footage').onclick = () =>
+  footage && saveFile(footage).catch((e) => sayFootage(`Not saved: ${message(e)}`));
 /** A pool of the kind wanted, or else on the processor, which also takes over should the chip fail later. */
 async function openIntake(onWait: () => void, onError: (m: string) => void): Promise<Intake> {
   const wanted = chipWanted();
@@ -580,7 +648,7 @@ async function film(
 ): Promise<{ shots: LumaImage[]; encodeMs: number }> {
   let failure: string | undefined;
   const queue = new FrameQueue(
-    await packFile(randomFile(bytes)),
+    await packFile(sampleFile(bytes)),
     { cols: 40, rows: 24, rate: 3, depth: 1 },
     (m) => (failure = m),
   );
