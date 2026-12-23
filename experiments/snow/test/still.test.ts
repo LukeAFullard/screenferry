@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { planStill } from '../demo/still.ts';
+import { planStill, SAMPLE_BYTES } from '../demo/still.ts';
 import { symbolBytes } from '../src/encoder.ts';
 import { GenerationPlan } from '../src/erasure.ts';
 import { CELL, layoutFor, MARGIN, sequenceFor } from '../src/layout.ts';
@@ -25,6 +25,9 @@ describe('still pictures', () => {
         expect(holds * (p.pictures - 1)).toBeLessThan(1.4 * payload);
       }
     }
+  });
+  it('hold the test file in one photo, even on a small laptop with buttons below', () => {
+    expect(planStill(SAMPLE_BYTES + 200, 1366, 768 - 56, 1).pictures).toBe(1);
   });
   it('have dots as large as the file allows', () => {
     const scale = (payload: number): number => planStill(payload, 3840, 2160, 1).scale;

@@ -131,6 +131,7 @@ async function run({ name, bytes, depth = 1, screen, camera = {}, preset = 'typi
 const laptop = [1512, 982, 2];
 const cases = [
   { name: 'one photo', bytes: 30_000, screen: laptop },
+  { name: 'small laptop', bytes: 15_000, screen: [1366, 768] },
   { name: 'grey', bytes: 80_000, depth: 2, screen: laptop },
   {
     name: 'from the side',
@@ -140,7 +141,7 @@ const cases = [
   },
   { name: 'several, one missed', bytes: 120_000, screen: laptop, skip: [1] },
 ];
-const lanes = [cases.slice(0, 2), cases.slice(2, 3), cases.slice(3)];
+const lanes = [cases.slice(0, 3), cases.slice(3, 4), cases.slice(4)];
 await Promise.all(
   lanes.map(async (lane) => {
     for (const c of lane) await run(c);

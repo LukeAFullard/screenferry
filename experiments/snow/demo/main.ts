@@ -13,7 +13,7 @@ import { advisePhoto, openPhoto, readPhoto } from './photo.ts';
 import type { EncodedFrame } from './encode-worker.ts';
 import { DecodePool, FrameQueue, Unavailable, type Capture, type Chip } from './pools.ts';
 import { setStage } from './stage.ts';
-import { planStill, type StillPlan } from './still.ts';
+import { planStill, SAMPLE_BYTES, type StillPlan } from './still.ts';
 
 const nextPaint = (): Promise<number> => new Promise((r) => requestAnimationFrame(r));
 
@@ -77,8 +77,7 @@ const bytesPerSecond = (fit: Fit, { rate, depth, fps }: Look): number =>
 
 const isStill = (): boolean => picked('way') === 'still';
 const sample = randomFile(1_000_000);
-/** Small enough for one photo. */
-const smallSample = randomFile(30_000);
+const smallSample = randomFile(SAMPLE_BYTES);
 const toSend = (): File => chosen ?? (isStill() ? smallSample : sample);
 /** More pictures than anyone wants to photograph. */
 const MOST_PICTURES = 40;

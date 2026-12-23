@@ -14,6 +14,8 @@ export interface StillPlan extends Fit {
 /** Larger dots help more than stronger codes do, down to the size at which a photo has pixels to spare. */
 const RATE = 3;
 const FEWEST_CELLS = 16;
+/** A test file for those who choose none: one photo's worth, even on a small laptop. */
+export const SAMPLE_BYTES = 15_000;
 /** Room for blocks that a reflection or a soft corner of the photo spoils. */
 const SPARE = 1.25;
 
