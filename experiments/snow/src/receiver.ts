@@ -86,6 +86,7 @@ export class SnowReceiver extends FrontEnd {
   process(img: LumaImage): CaptureReport {
     const report: CaptureReport = {
       locked: false,
+      view: 0,
       frames: [],
       tried: 0,
       decoded: 0,
@@ -112,6 +113,7 @@ export class SnowReceiver extends FrontEnd {
     const { warp, amplitude, frames } = look;
     if (!this.settle(found, warp, frames, wasLocked)) return report;
     report.locked = true;
+    report.view = this.share.view;
     report.pitch = this.cameraPitch(found);
     report.frames = frames!.filter((f) => f >= 0);
     this.readSlots(grid, amplitude, frames!, report);

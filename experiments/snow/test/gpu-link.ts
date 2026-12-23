@@ -71,7 +71,7 @@ async function send(receiver: SnowGpuReceiver, link: Link): Promise<Tally> {
 const LINKS: Record<string, Link> = {
   'black and white': { bytes: 15_000 },
   'four greys': { bytes: 30_000, depth: 2 },
-  'poor conditions': { bytes: 8_000, cols: 13, rows: 8, camera: PRESETS.hard },
+  'poor conditions': { bytes: 24_000, cols: 13, rows: 8, camera: PRESETS.hard },
   'frames mixed by a slow camera': { bytes: 40_000, camera: { displayFps: 60, cameraFps: 29 } },
   'a barrel lens': { bytes: 6_000, camera: { lens: 0.03 } },
   'a pincushion lens': { bytes: 6_000, camera: { lens: -0.02 } },

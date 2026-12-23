@@ -91,6 +91,7 @@ export class SnowGpuReceiver extends FrontEnd {
   private async start(raw: LumaImage): Promise<{ report: Promise<CaptureReport> }> {
     const report: CaptureReport = {
       locked: false,
+      view: 0,
       frames: [],
       tried: 0,
       decoded: 0,
@@ -117,6 +118,7 @@ export class SnowGpuReceiver extends FrontEnd {
     const { warp, amplitude, frames } = look;
     if (!this.settle(found, warp, frames, wasLocked)) return nothing;
     report.locked = true;
+    report.view = this.share.view;
     report.pitch = this.cameraPitch(found);
     report.frames = frames!.filter((f) => f >= 0);
     const done = this.decode(found.grid, amplitude, frames!, report);
@@ -336,7 +338,7 @@ export class SnowGpuReceiver extends FrontEnd {
         signal /
           Math.max(
             1e-9,
-            measured.reduce((s, v) => s + v, 0),
+            inView.reduce((s, slot) => s + measured[slot], 0),
           ),
       );
     if (transfer !== this.transfer) return report;

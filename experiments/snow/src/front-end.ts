@@ -31,6 +31,7 @@ import {
   scramble,
   type Layout,
 } from './layout.ts';
+import { COLS, RATES } from './ldpc.ts';
 import { hash32 } from './prng.ts';
 
 export interface LumaImage {
@@ -50,8 +51,10 @@ export interface SnowSymbol {
 }
 
 export interface CaptureReport {
-  /** Whether the corner rings and grid were recognised. */
+  /** Whether the picture was recognised, or some part of it. */
   locked: boolean;
+  /** Share of its blocks that were in view. */
+  view: number;
   /** Sender frames visible in this capture (two when the shutter caught a change). */
   frames: number[];
   /** Codewords attempted and decoded in this capture. */
@@ -121,6 +124,8 @@ export interface Grid {
 /** What a receiver takes on of a capture: its share of what is in view. */
 export interface Share {
   slots: number[];
+  /** Share of all slots that are in view, for whichever receiver. */
+  view: number;
   /** The rows of cells (plus one of context) they live in. */
   row0: number;
   row1: number;
@@ -157,8 +162,6 @@ export interface Lock {
   drift?: Move;
 }
 
-/** Cells of a slot that have to be in view for it to be worth a try. */
-const ENOUGH_CELLS = CELLS_PER_SLOT / 2;
 /** Pilots in a group to follow a loose frame by, and how sure of a match to be. Chance gets to about 4. */
 const LEADS = 96;
 const SURE = 4.8;
@@ -481,12 +484,15 @@ export abstract class FrontEnd {
   private shareOf(layout: Layout, which: Int32Array, inView?: Uint8Array): Share {
     const { cols, rows, slotCells, headerCells, hasPilots } = layout;
     const { part, parts } = this.opts;
+    // The code can fill in what is out of view, up to the share of a block that is there for that.
+    const { rows: checks } = RATES[this.header?.rate ?? 0];
+    const enough = Math.ceil(CELLS_PER_SLOT * (1 - checks / COLS));
     const all: number[] = [];
     for (let slot = 0; slot < layout.slots; slot++) {
       let n = inView ? 0 : CELLS_PER_SLOT;
       if (inView)
         for (let c = 0; c < CELLS_PER_SLOT; c++) n += inView[slotCells[slot * CELLS_PER_SLOT + c]];
-      if (n >= ENOUGH_CELLS) all.push(slot);
+      if (n >= enough) all.push(slot);
     }
     const slots = all.slice(
       Math.floor((all.length * part) / parts),
@@ -518,7 +524,8 @@ export abstract class FrontEnd {
     );
     const chosen: number[] = [];
     which.forEach((w, i) => active[w >> 2] && chosen.push(i));
-    return { slots, row0, row1, active, chosen: Int32Array.from(chosen) };
+    const view = all.length / layout.slots;
+    return { slots, view, row0, row1, active, chosen: Int32Array.from(chosen) };
   }
 
   /** Works out which cells the camera sees, and with that this receiver's share of the capture. */
@@ -1088,7 +1095,9 @@ export abstract class FrontEnd {
             { reach: 0.4, step: 0.2, near: 2 },
           ];
     // A close-up shows few of them: let them overlap.
-    const hop = lock.loose ? B / 2 : B;
+    const [x0, y0, x1, y1] = warp.window;
+    const few = (x1 - x0) * (y1 - y0) < 0.6 * layout.width * layout.height;
+    const hop = few ? B / 2 : B;
     const most = B * B * PILOTS_PER_CELL;
     const pxAt = this.scratch,
       pyAt = pxAt + most * 4,

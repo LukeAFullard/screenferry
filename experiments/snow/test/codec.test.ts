@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { SnowEncoder } from '../src/encoder.ts';
 import { GenerationDecoder, GenerationPlan, makeSymbol, MAX_SOURCE } from '../src/erasure.ts';
 import { decodeHeader, encodeHeader, HEADER_CODED_BITS } from '../src/header.ts';
-import { CELLS_PER_SLOT, layoutFor, sequenceFor } from '../src/layout.ts';
+import {
+  ACROSS,
+  CELLS_PER_SLOT,
+  DOWN,
+  isHeaderPlace,
+  layoutFor,
+  MAX_PILOTS,
+  sequenceFor,
+} from '../src/layout.ts';
 import { Ldpc, N } from '../src/ldpc.ts';
 import { xorshift32 } from '../src/prng.ts';
 
@@ -103,6 +111,37 @@ describe('layout', () => {
       const seqs = new Set(Array.from({ length: l.slots }, (_, s) => sequenceFor(7, s, l.slots)));
       expect(seqs.size).toBe(l.slots);
     }
+  });
+  it('has pilots that tell every place from every other, forwards, backwards and in any phase', () => {
+    const seen = new Set<string>();
+    let stretches = 0;
+    const note = (bits: number[]): void => {
+      // A stretch and its negative count as the same: the other direction's value may flip it.
+      const flip = bits[0];
+      seen.add(bits.map((b) => b ^ flip).join(''));
+      stretches++;
+    };
+    for (const sequence of [ACROSS, DOWN]) {
+      for (let at = 0; at + 16 <= MAX_PILOTS; at++) {
+        const bits = [...sequence.slice(at, at + 16)];
+        for (const way of [bits, [...bits].reverse()]) {
+          note(way);
+          note(way.map((b, i) => b ^ (i & 1)));
+        }
+      }
+    }
+    expect(seen.size).toBe(stretches);
+  });
+  it('has a header in every 8 by 8 cells', () => {
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const cells = Array.from({ length: 64 }, (_, i) => [x + (i & 7), y + (i >> 3)]);
+        expect(cells.some(([cx, cy]) => isHeaderPlace(cx, cy))).toBe(true);
+      }
+    }
+    const headers = new Set(layoutFor(44, 24).headerCells);
+    for (let c = 0; c < 44 * 24; c++)
+      if (isHeaderPlace(c % 44, Math.floor(c / 44))) expect(headers.has(c)).toBe(true);
   });
   it('produces balanced frames, black and white in equal measure', () => {
     const f = new SnowEncoder(new Uint8Array(5000), { cols: 20, rows: 20 }).frame(3);

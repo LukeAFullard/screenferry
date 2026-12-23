@@ -202,6 +202,7 @@ function combine(replies: Reading[]): Capture {
     combined: sum((r) => r.combined),
     symbols: replies.flatMap((r): SnowSymbol[] => r.symbols),
     pitch: mean((r) => r.pitch),
+    view: mean((r) => r.view),
     snr: mean((r) => r.snr),
     ms: Math.max(0, ...replies.map((r) => r.ms)),
   };

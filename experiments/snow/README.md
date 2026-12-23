@@ -37,17 +37,17 @@ Every block carries a CRC-32, and the demo checks the SHA-256 of the whole file.
 
 Whole files of random bytes, sent through `sim/channel.ts` and compared byte for
 byte. All arrived identical. 1080p camera, screen at 30 frames a second.
-The picture spans 92 % of the view (84 % in the "hard" row: any larger, and the
-tilt pushes a corner ring out of sight).
+The picture spans 92 % of the view (84 % in the "hard" row, where the tilt pushes
+corners out of sight otherwise; at 92 % it gets 269 KB/s).
 
 | Conditions                              | Mode  | Camera | File   | Time   | Speed         |
 | --------------------------------------- | ----- | ------ | ------ | ------ | ------------- |
 | Good: steady, sharp                     | grey  | 60 fps | 1 MB   | 0.51 s | **1967 KB/s** |
-| Typical phone, hand-held                | grey  | 60 fps | 1 MB   | 0.63 s | **1595 KB/s** |
+| Typical phone, hand-held                | grey  | 60 fps | 1 MB   | 0.61 s | **1639 KB/s** |
 | Typical phone, hand-held                | grey  | 30 fps | 900 KB | 0.83 s | 1088 KB/s     |
 | Typical phone, hand-held                | black | 30 fps | 700 KB | 0.90 s | 781 KB/s      |
 | USB webcam: soft, noisy, MJPEG          | black | 30 fps | 300 KB | 0.72 s | 414 KB/s      |
-| Hard: dim, shaky, soft focus, tilted    | black | 30 fps | 250 KB | 0.83 s | 302 KB/s      |
+| Hard: dim, shaky, soft focus, tilted    | black | 30 fps | 250 KB | 0.79 s | 315 KB/s      |
 | _QR v40 in the same "typical" camera_   |       | 30 fps |        |        | _70 KB/s_     |
 
 "60 fps" and "30 fps" are simulated as 59 and 29, so that the camera drifts
@@ -97,6 +97,48 @@ they come. On the simulated captures it reads the same blocks as the processor's
 receiver, give or take a few hopeless ones. The demo times both on the device at
 hand and uses the faster, and goes back to the processor if the chip fails.
 
+### Any part of the picture
+
+The camera does not have to see all of it, nor any corner. Every patch of the
+static says where it belongs:
+
+1. Edges between dots can only be where the grid lines are, so the edges have a
+   rhythm. A Fourier transform of 256 x 256 pixels shows the size and direction of
+   the dots, and following its phase outwards shows every grid line, perspective
+   and lens included.
+2. The pilots are the product of a value for the column and one for the row, both
+   from sequences in which no stretch of 16 occurs twice, not even backwards. One
+   module in 64 is a pilot, so there are 64 places to try. Only the right one has
+   that structure, and the sequences then tell which part this is, and which way up.
+3. Headers sit in every stretch of 8 x 8 cells. They confirm it, and give the size
+   of the whole grid.
+
+From then on five small groups of pilots show how the picture moves, turns and
+grows. Blocks move about from frame to frame, so a view that never changes still
+gets the whole file. The corner rings are the quicker way in when all are there.
+
+The "typical" phone with the 44 x 24 grid (code rate 2 of 3), 150 KB. The version
+before this one found nothing in any of these:
+
+| View                                  | Blocks in view | Time  |
+| ------------------------------------- | -------------- | ----- |
+| One corner covered by a hand          | nearly all     | 0.2 s |
+| All four corners covered              | nearly all     | 0.3 s |
+| Too close                             | 51 %           | 0.4 s |
+| From the side by 35 degrees, close    | 63 %           | 0.4 s |
+| Turned by 45 degrees, corners cut off | 52 %           | 0.5 s |
+| Upside down and close                 | 47 %           | 0.6 s |
+| On its side, close                    | 31 %           | 1.1 s |
+
+At twice the size of the view, 16 % of the blocks are in it, and 72 % of the file
+arrived in 1.3 s. While the camera moves in, about and out again for three
+seconds, it reads 94 to 100 % of the blocks that are fully in view, depending on
+the camera. It needs some 8 x 8 cells in view, and dots of about 2 pixels.
+
+Looking for static where there is none takes the processor two to seven times as
+long per capture as before. It found nothing by mistake in a blank wall, text,
+noise, static of another kind, a chessboard or a grille.
+
 ## A file in one photo
 
 Under **Send**, **Still** shows a picture that stands still. Photograph it with
@@ -124,12 +166,14 @@ otherwise. All read whole:
   only 1.2 pixels wide.
 - Photos of 24 and 48 megapixels, and one shrunk to 1600 pixels.
 
-From 40 degrees to the side it finds nothing. Four greys do not survive a harsh
-contrast curve, which some phones may apply. The simulator knows nothing of
-colour filters on the sensor or of phones that merge several shots into one.
+Photos of parts add up: two that each show 60 % of the picture give the whole file.
+At 12 megapixels it reads photos from 50 degrees to the side; at 3 megapixels it
+finds nothing from 40 degrees. Four greys do not survive a harsh contrast curve,
+which some phones may apply. The simulator knows nothing of colour filters on the
+sensor or of phones that merge several shots into one.
 
 A photo has no next picture to make up for it, so the receiver's `patient` option
-spends up to a few seconds on finding the corners where the quick search fails.
+spends up to a few seconds on finding the picture where the quick search fails.
 
 ## A file inside a video
 
@@ -178,14 +222,15 @@ need HTTPS, `localhost`, or a page opened from disk.
    how the graphics chip compares with the processor.
 2. Sending device: keep the defaults, then **Show the static**.
 3. Receiving device: **Receive**, **Start camera**, and fill the view with the
-   static, all four corner rings visible.
+   static. Any part of it will do, but all of it is fastest.
 4. If "Blocks read" stays high, step up: smaller dots, then four greys.
 
 **Copy these numbers** collects what a bug report or a results table needs.
 
 ## Known limits
 
-- All four corner rings must be visible to start. After that, some may be hidden.
+- Both devices need the same version of the page. The pattern changed when it became
+  readable in parts, and videos made before that cannot be read any more.
 - Lens distortion up to about 3 % is handled. Beyond that, wide pictures lose
   blocks or do not lock.
 - Files up to 109 MB at the default code rate. Nothing is encrypted: anyone who
