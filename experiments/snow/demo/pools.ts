@@ -94,10 +94,16 @@ export class DecodePool {
   private readonly onError: (message: string) => void;
   private stopped = false;
 
-  private constructor(chip: Chip, onReady: () => void, onError: (message: string) => void) {
+  private constructor(
+    chip: Chip,
+    photo: boolean,
+    onReady: () => void,
+    onError: (message: string) => void,
+  ) {
     this.chip = chip;
     this.onError = onError;
-    this.size = chip === 'gpu' ? 1 : Math.max(1, Math.min(4, cores - 1));
+    // Every worker holds the whole image, and photos are large.
+    this.size = chip === 'gpu' || photo ? 1 : Math.max(1, Math.min(4, cores - 1));
     let ready = 0;
     this.workers = Array.from({ length: this.size }, (_, part) => {
       const worker = new DecodeWorker();
@@ -108,18 +114,22 @@ export class DecodePool {
         else if (++ready === this.size) onReady();
       };
       worker.onerror = (e) => this.fail(e.message || 'The decoder could not start.');
-      const start = chip === 'gpu' ? chip : { part, parts: this.size };
+      const start = chip === 'gpu' ? chip : { part, parts: this.size, patient: photo };
       worker.postMessage({ start } satisfies DecodeRequest);
       return worker;
     });
   }
 
-  /** Resolves once it can take images. After that, `onError` hears of any trouble. */
-  static open(chip: Chip, onError: (message: string) => void): Promise<DecodePool> {
+  /**
+   * Resolves once it can take images. After that, `onError` hears of any trouble.
+   * `photo` is for large single images, which may take a few seconds each.
+   */
+  static open(chip: Chip, onError: (message: string) => void, photo = false): Promise<DecodePool> {
     return new Promise((resolve, reject) => {
       let open = false;
       const pool: DecodePool = new DecodePool(
         chip,
+        photo,
         () => {
           open = true;
           resolve(pool);

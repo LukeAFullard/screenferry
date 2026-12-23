@@ -5,7 +5,7 @@
     <title>Snow file transfer</title>
     <meta
       name="claude:search"
-      content="Sends a file from one screen to another device's camera as fast black-and-white static, with no network. Pick a file and show it on one device, scan it with the camera on the other, put a file inside a video clip, or run a check with no camera. White page with a band of TV snow; also called optical file transfer, animated barcode or screen-to-camera transfer."
+      content="Sends a file from one screen to another device's camera as fast black-and-white static, with no network. Pick a file and show it on one device, scan it with the camera on the other or take a single photo of a still picture, put a file inside a video clip, or run a check with no camera. White page with a band of TV snow; also called optical file transfer, animated barcode or screen-to-camera transfer."
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <style>
@@ -235,6 +235,20 @@
         background: #fff;
         cursor: none;
       }
+      #stage.steady {
+        cursor: auto;
+      }
+      #controls {
+        position: absolute;
+        inset: auto 0 0;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 4px 8px;
+        color: #111;
+      }
       #stage canvas {
         position: absolute;
         image-rendering: pixelated;
@@ -274,6 +288,10 @@
         </div>
         <p id="chosen" class="soft"></p>
         <fieldset>
+          <legend>Picture</legend>
+          <div class="choices" id="way"></div>
+        </fieldset>
+        <fieldset id="sizes">
           <legend>Dot size</legend>
           <div class="choices" id="density"></div>
         </fieldset>
@@ -281,7 +299,7 @@
           <legend>Shades</legend>
           <div class="choices" id="depth"></div>
         </fieldset>
-        <div class="row">
+        <div class="row" id="pace">
           <label for="fps">Frames per second</label>
           <select id="fps">
             <option>10</option>
@@ -291,19 +309,21 @@
             <option>60</option>
           </select>
         </div>
-        <p class="warning">
+        <p class="warning" id="flicker">
           <b>Flicker warning.</b> This fills the screen with fast-changing black-and-white static.
           Do not start it if you, or anyone who can see the screen, is sensitive to flashing light.
         </p>
         <button class="go" id="show">Show the static</button>
         <p class="soft" style="margin-top: 16px">
-          <span id="plan"></span> Tap the static or press Esc to stop. Turn the brightness up.
+          <span id="plan"></span> <span id="how"></span> Turn the brightness up.
         </p>
       </section>
 
       <section id="receive" hidden>
         <div class="row">
           <button class="go" id="camera">Start camera</button>
+          <button class="go" id="photo">Use photos</button>
+          <input type="file" id="photos" accept="image/*" multiple hidden />
           <button class="go" id="save" hidden>Save file</button>
         </div>
         <div class="row">
@@ -383,7 +403,16 @@
       Experimental. Speeds so far come from a simulated camera; real devices will differ.
     </footer>
 
-    <div id="stage" hidden><canvas id="screen"></canvas></div>
+    <div id="stage" hidden>
+      <canvas id="screen"></canvas>
+      <div id="controls" hidden>
+        <button id="previous">Previous</button>
+        <span id="which" aria-live="polite"></span>
+        <button id="next">Next</button>
+        <button id="picture">Save picture</button>
+        <button id="close">Close</button>
+      </div>
+    </div>
     <!-- script -->
   </body>
 </html>
