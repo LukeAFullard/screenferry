@@ -227,6 +227,31 @@ need HTTPS, `localhost`, or a page opened from disk.
 
 **Copy these numbers** collects what a bug report or a results table needs.
 
+### Test footage
+
+Tick **Keep test footage** before **Start camera**, and the page keeps up to 16 of
+the pictures the camera gave it, spread over the transfer. **Save footage** puts
+them in one ZIP file of about 20 MB, as PNGs with exactly the greys the receiver
+got, with `about.json` for the numbers. If the static was never found, the last few
+pictures are kept, which may show why.
+
+Send the page's own test file for this (choose no file). It is the same noise every
+time, so what each dot should have been is known, also where a block could not be
+read:
+
+```bash
+node experiments/snow/sim/footage.ts snow-footage.zip
+```
+
+reads each picture on its own and says how many dots were right. That makes real
+footage useful for finding out what the simulator gets wrong, and for training a
+better reader.
+
+The pictures show all the camera saw, and whoever has them may be able to read
+parts of the file. The page shows them before they are saved, and sends them
+nowhere. `about.json` names the browser and the camera's settings, not the camera
+or the file.
+
 ## Known limits
 
 - Both devices need the same version of the page. The pattern changed when it became
@@ -278,6 +303,14 @@ makes a video in every look with the built page, and saves them in `videos`
 ```bash
 node experiments/snow/sim/watch.ts videos/panel.mp4 videos/inside.bin mbps=5 height=720
 ```
+
+```bash
+node experiments/snow/tools/check-footage.mjs footage
+```
+
+points a simulated webcam at the built page, saves the footage it offers in
+`footage`, and compares it with what the camera gave (also with Playwright, and not
+in CI).
 
 ```bash
 node experiments/snow/sim/bench.ts file:typical:44x24:3:30:bytes=700000 qr:typical:40:30

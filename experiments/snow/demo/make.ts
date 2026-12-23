@@ -1,9 +1,10 @@
 import { SnowEncoder } from '../src/encoder.ts';
 import { packFile, unpackFile } from '../src/file.ts';
 import { MARGIN } from '../src/layout.ts';
-import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
+import { $, choices, kb, message, picked, saveFile } from './dom.ts';
 import { Intake, toLuma } from './intake.ts';
 import { DecodePool } from './pools.ts';
+import { sampleFile } from './sample.ts';
 import { FPS, LONGEST, planVideo, STYLES, type Look, type Plan } from './plan.ts';
 import { canMakeVideo, drawStatic, makeVideo, openVideo, seek, still, type Clip } from './video.ts';
 
@@ -20,7 +21,7 @@ choices(
 );
 
 let clip: Clip = { width: 1920, height: 1080, seconds: 8 };
-let inside = randomFile(100_000);
+let inside = sampleFile(100_000);
 let payload: Uint8Array | undefined;
 let making: AbortController | undefined;
 let result: File | undefined;
