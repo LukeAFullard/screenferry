@@ -48,12 +48,14 @@ export async function readPhoto(image: LumaImage, assembler: SnowAssembler): Pro
 /** What to tell someone whose file is not whole after this photo. */
 export function advisePhoto(c: Capture, isNew: boolean, progress: number): string {
   if (!c.locked)
-    return 'No static found in this photo. Stand straight in front of the screen and get all four corner rings in.';
+    return 'No static found in this photo. Stand straight in front of the screen and fill the photo with it.';
   if (c.decoded < 0.4 * c.tried || c.decoded === 0)
     return c.pitch < 1.6
       ? 'The dots are too small in this photo. Move closer and take another.'
       : 'This photo is too soft to read all of it. Hold still, tap the screen to focus, and take another.';
   const have = `${Math.floor(100 * progress)}% of the file is here.`;
+  if (isNew && c.view < 0.9)
+    return `${have} This photo shows ${Math.round(100 * c.view)}% of the picture: photograph the rest of it, or the next one.`;
   return isNew
     ? `${have} Photograph the next picture on the sender too.`
     : `${have} This photo added nothing new. Photograph the next picture on the sender.`;

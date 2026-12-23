@@ -5,12 +5,13 @@ import {
   CELL,
   CELL_DATA,
   CELLS_PER_SLOT,
+  headerSalt,
   layoutFor,
   MAX_CELLS,
   MIN_CELLS,
   PILOT_OFFSETS,
   PHASES,
-  pilotBit,
+  pilotOf,
   scramble,
   sequenceFor,
   type Layout,
@@ -70,7 +71,7 @@ export class SnowEncoder {
     new DataView(this.data.buffer).setUint32(0, payload.length);
     this.data.set(payload, LENGTH_BYTES);
     this.plan = new GenerationPlan(this.symbols);
-    this.transferId = crc32(this.data) & 1023;
+    this.transferId = crc32(this.data) & 4095;
   }
 
   /** The codeword (before scrambling) for an outer-code sequence number. */
@@ -101,10 +102,12 @@ export class SnowEncoder {
       symbols: this.symbols,
       rate: this.rate,
       depth: this.depth,
+      cols: layout.cols,
+      rows: layout.rows,
     });
     layout.headerCells.forEach((cell) => {
       const bits = header.slice();
-      scramble(bits, cell, 0xbeef);
+      scramble(bits, headerSalt(cell % layout.cols, Math.floor(cell / layout.cols)), 0xbeef);
       const origin = cellOrigin(layout, cell);
       for (let i = 0; i < CELL_DATA.length; i++)
         grid[moduleAt(layout, origin, CELL_DATA[i])] = bits[i] ? 0 : 255;
@@ -158,7 +161,7 @@ function drawFixedParts(grid: Uint8Array, l: Layout, phase: number): void {
     if (!l.hasPilots[cell]) continue;
     const origin = cellOrigin(l, cell);
     PILOT_OFFSETS.forEach(([x, y], p) => {
-      grid[origin + y * l.width + x] = pilotBit(cell, p, phase) * 255;
+      grid[origin + y * l.width + x] = pilotOf(l.cols, cell, p, phase) * 255;
     });
   }
   for (const cell of l.spareCells) {

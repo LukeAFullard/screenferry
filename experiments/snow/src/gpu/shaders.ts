@@ -1,3 +1,4 @@
+import { EDGE } from '../geometry.ts';
 import { CELL, CELLS_PER_SLOT, FINDER_CENTER, PHASES } from '../layout.ts';
 import { COLS, N, NORMALIZATION, Z } from '../ldpc.ts';
 import { PAD } from '../front-end.ts';
@@ -29,6 +30,7 @@ struct Camera {
   count: u32,      // modules to pick out
   seen: u32,       // corner rings in view, one bit each
   h: array<vec4f, 3>,
+  window: vec4f,   // the part of the grid that the bend describes: from, to
 }
 @group(0) @binding(0) var<uniform> cam: Camera;
 `;
@@ -36,7 +38,7 @@ struct Camera {
 /** Module coordinates to camera pixels: see Warp in geometry.ts. Expects `bend`, 10 terms for x and 10 for y. */
 const WARP = /* wgsl */ `
 fn basis(m: vec2f) -> array<f32, 10> {
-  let u = 2.0 * m / (vec2f(cam.cells) * ${CELL}.0) - 1.0;
+  let u = clamp(2.0 * (m - cam.window.xy) / (cam.window.zw - cam.window.xy) - 1.0, vec2f(-${EDGE}), vec2f(${EDGE}));
   let x = u.x;
   let y = u.y;
   return array<f32, 10>(1, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y);
@@ -372,7 +374,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) r: u3
       let a = bitcast<f32>(setup[slot * ${PHASES * CELLS_PER_SLOT}u + i]);
       signal += a * a;
     }
-    noise = max(0.004, total / ${N}.0 - signal / ${CELLS_PER_SLOT}.0);
+    // Of a slot that is partly out of view, the pilots know better.
+    if (noise == 0.0) { noise = max(0.004, total / ${N}.0 - signal / ${CELLS_PER_SLOT}.0); }
   }
   state[${STATE_HEAD}u + slot] = noise;
 }`;

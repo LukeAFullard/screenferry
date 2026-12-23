@@ -1,9 +1,10 @@
 import { Camera } from '../../../src/scan/camera';
 import { SnowAssembler } from '../src/assembler.ts';
-import { SnowEncoder, symbolBytes } from '../src/encoder.ts';
+import { symbolBytes } from '../src/encoder.ts';
 import { packFile, unpackFile } from '../src/file.ts';
 import { CELL, layoutFor } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
+import { xorshift32 } from '../src/prng.ts';
 import type { LumaImage } from '../src/receiver.ts';
 import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
 import { fitScreen, type Fit } from './fit.ts';
@@ -285,12 +286,14 @@ $('show').onclick = () => void (isStill() ? showStill() : show());
 // ---------------------------------------------------------------- receive
 
 function advise(c: Capture): string {
-  if (!c.locked) return 'Looking for the static. Fill the view with it, all four corners visible.';
+  if (!c.locked) return 'Looking for the static. Fill the view with it.';
   if (c.tried > 0 && c.decoded / c.tried < 0.3)
     return c.pitch < 2
       ? 'Found it, but too small to read. Move closer, or send larger dots.'
       : 'Found it, but the picture is soft. Hold still, or tap the screen to focus.';
-  return 'Receiving.';
+  return c.view < 0.9
+    ? `Receiving from the ${Math.round(100 * c.view)}% of the picture in view. It goes faster with all of it.`
+    : 'Receiving.';
 }
 
 const fpsOf = (video: HTMLVideoElement): number =>
@@ -370,6 +373,7 @@ async function receive(): Promise<void> {
         'Camera',
         size ? `${Math.min(size.width, size.height)}p, ${Math.round(fpsOf(video))} fps` : 'unknown',
       ],
+      ['In view', c.locked ? `${Math.round(100 * c.view)}%` : 'nothing'],
       ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
       ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
       ['Work per picture', `${(totals.ms / totals.captures).toFixed(0)} ms`],
@@ -491,6 +495,7 @@ async function receivePhotos(files: File[]): Promise<void> {
           ['Received', kb(assembler.bytesReceived)],
           ['Of', kb(assembler.totalBytes ?? 0)],
           ['Photo', `${image.width} x ${image.height}`],
+          ['In view', c.locked ? `${Math.round(100 * c.view)}%` : 'nothing'],
           ['Blocks read', String(c.decoded)],
           ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
           ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
@@ -716,16 +721,17 @@ $('run').onclick = () => void check();
 // ---------------------------------------------------------------- start
 
 {
-  // Part of a real frame, standing still, as the page's picture. The corner rings are cut off,
-  // so that no camera takes it for a transfer.
-  const encoder = new SnowEncoder(new Uint8Array(4000), { cols: 26, rows: 10 });
-  const { width, height } = encoder.layout;
+  // Static standing still, as the page's picture. Not from a real frame: a camera reads any part of those.
   const still = $<HTMLCanvasElement>('still');
-  still.width = width - 2 * CELL;
-  still.height = height - 2 * CELL;
-  const pixels = new ImageData(width, height);
-  encoder.frame(0).forEach((v, i) => pixels.data.set([v, v, v, 255], i * 4));
-  still.getContext('2d')!.putImageData(pixels, -CELL, -CELL);
+  still.width = 24 * CELL;
+  still.height = 8 * CELL;
+  const pixels = new ImageData(still.width, still.height);
+  const next = xorshift32(1);
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    const v = next() >>> 31 ? 255 : 0;
+    pixels.data.set([v, v, v, 255], i);
+  }
+  still.getContext('2d')!.putImageData(pixels, 0, 0);
 }
 void describe();
 const wanted = location.hash.slice(1);

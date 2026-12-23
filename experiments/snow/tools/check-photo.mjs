@@ -63,8 +63,26 @@ const jpeg = async (tab, { data, width, height }) => {
   return Buffer.from(text, 'base64');
 };
 
+/** What a photo shows that takes in only some of the width, from one share of it to another. */
+function crop({ data, width, height }, [from, to]) {
+  const [x0, x1] = [from, to].map((v) => Math.round(v * width));
+  const out = new Uint8Array((x1 - x0) * height);
+  for (let y = 0; y < height; y++)
+    out.set(data.subarray(y * width + x0, y * width + x1), y * (x1 - x0));
+  return { data: out, width: x1 - x0, height };
+}
+
 let good = true;
-async function run({ name, bytes, depth = 1, screen, camera = {}, preset = 'typical', skip = [] }) {
+async function run({
+  name,
+  bytes,
+  depth = 1,
+  screen,
+  camera = {},
+  preset = 'typical',
+  skip = [],
+  parts,
+}) {
   const start = Date.now();
   const file = random(bytes);
   const [w, h, deviceScaleFactor = 1] = screen;
@@ -88,7 +106,8 @@ async function run({ name, bytes, depth = 1, screen, camera = {}, preset = 'typi
   await taker.waitForTimeout(200);
   let said = '';
   let taken = 0;
-  for (let i = 0; taken < count + skip.length + 1 && !said.includes('arrived'); i++) {
+  const most = parts?.length ?? count + skip.length + 1;
+  for (let i = 0; taken < most && !said.includes('arrived'); i++) {
     await sender.locator('#which', { hasText: /\S/ }).waitFor();
     if (!skip.includes(i)) {
       const picture = await shown(sender);
@@ -101,10 +120,8 @@ async function run({ name, bytes, depth = 1, screen, camera = {}, preset = 'typi
         seed: i + 1,
         ...camera,
       });
-      const photo = await jpeg(
-        taker,
-        channel.capture(0, () => picture),
-      );
+      const shot = channel.capture(0, () => picture);
+      const photo = await jpeg(taker, parts ? crop(shot, parts[taken]) : shot);
       if (folder) writeFileSync(join(folder, `${name.replaceAll(' ', '-')}-${i + 1}.jpg`), photo);
       await taker.setInputFiles('#photos', {
         name: 'photo.jpg',
@@ -115,6 +132,7 @@ async function run({ name, bytes, depth = 1, screen, camera = {}, preset = 'typi
       said = await taker.textContent('#status');
       taken++;
     }
+    if (parts) continue; // all of the same picture
     const before = await sender.textContent('#which');
     await sender.click('#next');
     await sender.waitForFunction((t) => document.getElementById('which').textContent !== t, before);
@@ -139,9 +157,18 @@ const cases = [
     screen: [1920, 1080],
     camera: { yaw: 22, tilt: 8, fill: 0.75 },
   },
+  {
+    name: 'in two parts',
+    bytes: 30_000,
+    screen: laptop,
+    parts: [
+      [0, 0.6],
+      [0.4, 1],
+    ],
+  },
   { name: 'several, one missed', bytes: 120_000, screen: laptop, skip: [1] },
 ];
-const lanes = [cases.slice(0, 3), cases.slice(3, 4), cases.slice(4)];
+const lanes = [cases.slice(0, 3), cases.slice(3, 5), cases.slice(5)];
 await Promise.all(
   lanes.map(async (lane) => {
     for (const c of lane) await run(c);
