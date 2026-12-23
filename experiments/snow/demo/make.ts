@@ -4,21 +4,8 @@ import { MARGIN } from '../src/layout.ts';
 import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
 import { Intake, toLuma } from './intake.ts';
 import { DecodePool } from './pools.ts';
-import {
-  canMakeVideo,
-  drawStatic,
-  FPS,
-  LONGEST,
-  makeVideo,
-  openVideo,
-  planVideo,
-  seek,
-  still,
-  STYLES,
-  type Clip,
-  type Look,
-  type Plan,
-} from './video.ts';
+import { FPS, LONGEST, planVideo, STYLES, type Look, type Plan } from './plan.ts';
+import { canMakeVideo, drawStatic, makeVideo, openVideo, seek, still, type Clip } from './video.ts';
 
 /** The tab that puts a file inside a video. */
 

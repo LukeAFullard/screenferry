@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { demux, packetReader } from '../demo/demux.ts';
 import { mp4, type Track } from '../demo/mp4.ts';
 import { CELL, MARGIN, MAX_CELLS, MIN_CELLS } from '../src/layout.ts';
-import { planVideo, sizeFor, STYLES, type Look } from '../demo/video.ts';
+import { planVideo, sizeFor, STYLES, type Look } from '../demo/plan.ts';
 import { SnowEncoder } from '../src/encoder.ts';
 
 const bytes = (n: number, seed: number): Uint8Array<ArrayBuffer> =>
