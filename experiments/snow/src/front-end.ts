@@ -63,6 +63,11 @@ export interface ReceiverOptions {
    */
   part?: number;
   parts?: number;
+  /**
+   * For photos, where there is no next picture: spends up to a second or so on
+   * finding the frame, at angles that a live view would not put up with.
+   */
+  patient?: boolean;
   /** Switches for ablation experiments; all on by default. */
   equalize?: boolean;
   unmix?: boolean;
@@ -74,6 +79,8 @@ const SCRATCH_BYTES = 1 << 17;
 const MAX_RINGS = 4096;
 export const STEP = 8;
 const ENOUGH_PILOTS = 4096;
+/** Radial distortions worth trying. */
+const LENSES = [0, 0.03, 0.055, -0.025];
 const PATIENCE = 4;
 export const TAPS = 37;
 /** Weak evidence for blocks not decoded yet is kept for this many blocks (4 KB each). */
@@ -192,7 +199,15 @@ export abstract class FrontEnd {
   } = {};
 
   constructor(opts: ReceiverOptions = {}) {
-    this.opts = { part: 0, parts: 1, equalize: true, unmix: true, combine: true, ...opts };
+    this.opts = {
+      part: 0,
+      parts: 1,
+      patient: false,
+      equalize: true,
+      unmix: true,
+      combine: true,
+      ...opts,
+    };
     const { k } = this;
     this.lut = k.alloc(256 * 2);
     // Undo the display/camera tone curve, so that blur and frame mixing become (nearly) linear.
@@ -453,6 +468,15 @@ export abstract class FrontEnd {
       const lock = this.identify(quad);
       if (lock) return lock;
     }
+    if (this.opts.patient) {
+      // The likeliest corners may still be the wrong ones: try a plain lens on all of them first.
+      const quads = findQuads(view(), true);
+      for (const lens of LENSES)
+        for (const quad of quads) {
+          const lock = this.identifyWith(quad, lens);
+          if (lock) return lock;
+        }
+    }
     return tracked;
   }
 
@@ -462,7 +486,7 @@ export abstract class FrontEnd {
    * per cent of distortion moves the edge of a wide picture by several modules.
    */
   private identify(quad: Finder[]): Lock | null {
-    for (const lens of [0, 0.03, 0.055, -0.025]) {
+    for (const lens of LENSES) {
       const lock = this.identifyWith(quad, lens);
       if (lock) return lock;
     }
@@ -477,8 +501,10 @@ export abstract class FrontEnd {
       const q = [0, 1, 2, 3].map((i) => quad[(i + turn) % 4]);
       const c0 = Math.round((length(q[0], q[1]) + length(q[3], q[2])) / 2);
       const r0 = Math.round((length(q[1], q[2]) + length(q[0], q[3])) / 2);
-      const dc = 1 + Math.round(c0 * 0.08),
-        dr = 1 + Math.round(r0 * 0.08);
+      // Seen from the side, a frame looks narrower than it is.
+      const doubt = this.opts.patient ? 0.16 : 0.08;
+      const dc = 1 + Math.round(c0 * doubt),
+        dr = 1 + Math.round(r0 * doubt);
       for (let cols = Math.max(MIN_CELLS, c0 - dc); cols <= Math.min(MAX_CELLS, c0 + dc); cols++) {
         for (
           let rows = Math.max(MIN_CELLS, r0 - dr);

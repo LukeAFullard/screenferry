@@ -1,14 +1,19 @@
 import { Camera } from '../../../src/scan/camera';
+import { SnowAssembler } from '../src/assembler.ts';
 import { SnowEncoder, symbolBytes } from '../src/encoder.ts';
 import { packFile, unpackFile } from '../src/file.ts';
-import { CELL, layoutFor, MARGIN } from '../src/layout.ts';
+import { CELL, layoutFor } from '../src/layout.ts';
 import { Ldpc } from '../src/ldpc.ts';
 import type { LumaImage } from '../src/receiver.ts';
 import { $, choices, kb, message, picked, randomFile, saveFile } from './dom.ts';
 import { fitScreen, type Fit } from './fit.ts';
 import { Intake, toLuma } from './intake.ts';
 import { openMaker } from './make.ts';
+import { advisePhoto, openPhoto, readPhoto } from './photo.ts';
+import type { EncodedFrame } from './encode-worker.ts';
 import { DecodePool, FrameQueue, Unavailable, type Capture, type Chip } from './pools.ts';
+import { setStage } from './stage.ts';
+import { planStill, type StillPlan } from './still.ts';
 
 const nextPaint = (): Promise<number> => new Promise((r) => requestAnimationFrame(r));
 
@@ -44,6 +49,11 @@ const SHADES = [
   { name: 'Black and white', value: 1, note: 'Start here' },
   { name: 'Four greys', value: 2, note: 'Twice the data, needs a clean view' },
 ];
+const WAYS = [
+  { name: 'Moving', value: 'moving', note: 'To film. Fast, any size of file' },
+  { name: 'Still', value: 'still', note: 'To photograph. No flicker, small files' },
+];
+choices('way', WAYS, 0);
 choices('density', SIZES, 1);
 choices('depth', SHADES, 0);
 
@@ -65,22 +75,68 @@ function look(): Look {
 const bytesPerSecond = (fit: Fit, { rate, depth, fps }: Look): number =>
   layoutFor(fit.cols, fit.rows).slots * symbolBytes(new Ldpc(rate)) * depth * fps;
 
-function describe(): void {
-  const l = look();
-  const dpr = devicePixelRatio;
-  const fit = fitScreen(Math.round(screen.width * dpr), Math.round(screen.height * dpr), l.cells);
-  $('plan').textContent = `Sends ${kb(bytesPerSecond(fit, l))} a second if every block is read.`;
+const isStill = (): boolean => picked('way') === 'still';
+const sample = randomFile(1_000_000);
+/** Small enough for one photo. */
+const smallSample = randomFile(30_000);
+const toSend = (): File => chosen ?? (isStill() ? smallSample : sample);
+/** More pictures than anyone wants to photograph. */
+const MOST_PICTURES = 40;
+/** Height of the buttons under a still picture, in CSS pixels. */
+const CONTROLS = 56;
+
+let packed: { file: File; payload: Promise<Uint8Array> } | undefined;
+/** The file as it will be sent. Packing takes a moment, so the last one is kept. */
+function payloadOf(file: File): Promise<Uint8Array> {
+  if (packed?.file !== file) packed = { file, payload: packFile(file) };
+  return packed.payload;
+}
+const planFor = (payload: Uint8Array, w: number, h: number): StillPlan =>
+  planStill(payload.length, Math.round(w), Math.round(h), +picked('depth') as 1 | 2);
+
+let described = 0;
+async function describe(): Promise<void> {
+  const mine = ++described;
+  const still = isStill();
+  const file = toSend();
+  $('sizes').hidden = $('pace').hidden = $('flicker').hidden = still;
+  $('show').textContent = still ? 'Show the picture' : 'Show the static';
+  $('how').textContent = still
+    ? 'Photograph it with any camera app and open the photo under Receive, or point the camera there at it.'
+    : 'Tap the static or press Esc to stop.';
   $('chosen').textContent = chosen
     ? `${chosen.name}, ${kb(chosen.size)}`
-    : 'No file chosen: a 1 MB test file will be sent.';
+    : `No file chosen: a ${kb(file.size)} test file will be sent.`;
+  const [w, h] = [screen.width * devicePixelRatio, screen.height * devicePixelRatio];
+  const button = $<HTMLButtonElement>('show');
+  button.disabled = false;
+  if (!still) {
+    const l = look();
+    const fit = fitScreen(Math.round(w), Math.round(h), l.cells);
+    $('plan').textContent = `Sends ${kb(bytesPerSecond(fit, l))} a second if every block is read.`;
+    return;
+  }
+  $('plan').textContent = '';
+  const payload = await payloadOf(file).catch(() => undefined);
+  if (mine !== described || !payload) return;
+  const { pictures } = planFor(payload, w, h - CONTROLS * devicePixelRatio);
+  button.disabled = pictures > MOST_PICTURES;
+  $('plan').textContent =
+    pictures === 1
+      ? 'Fits in one photo.'
+      : pictures <= MOST_PICTURES
+        ? `Takes ${pictures} photos, one of each picture, in any order.`
+        : `Too big to photograph: it would take ${pictures} pictures. Send it moving instead.`;
 }
 $<HTMLInputElement>('file').onchange = (e) => {
   chosen = (e.target as HTMLInputElement).files?.[0];
-  describe();
+  void describe();
 };
-$('density').onchange = $('depth').onchange = $('fps').onchange = describe;
-
-const sample = randomFile(1_000_000);
+$('way').onchange =
+  $('density').onchange =
+  $('depth').onchange =
+  $('fps').onchange =
+    () => void describe();
 
 async function show(): Promise<void> {
   const button = $<HTMLButtonElement>('show');
@@ -102,7 +158,7 @@ async function show(): Promise<void> {
     if (!document.fullscreenElement) stop();
   };
   try {
-    const payload = await packFile(chosen ?? sample);
+    const payload = await payloadOf(toSend());
     // Measure the space really available: browser bars may still be there.
     await nextPaint();
     const { cells, depth, rate, fps } = look();
@@ -120,22 +176,7 @@ async function show(): Promise<void> {
     document.addEventListener('fullscreenchange', left);
     wake = await navigator.wakeLock?.request('screen').catch(() => undefined);
 
-    // One canvas pixel per device pixel, enlarged by a whole number: modules stay crisp and equal.
-    const canvas = $<HTMLCanvasElement>('screen');
-    const ctx = canvas.getContext('2d', { alpha: false })!;
-    const small = document.createElement('canvas');
-    const smallCtx = small.getContext('2d', { alpha: false })!;
-    const layout = layoutFor(fit.cols, fit.rows);
-    small.width = layout.width + 2 * MARGIN;
-    small.height = layout.height + 2 * MARGIN;
-    canvas.width = small.width * fit.scale;
-    canvas.height = small.height * fit.scale;
-    canvas.style.width = `${canvas.width / dpr}px`;
-    canvas.style.height = `${canvas.height / dpr}px`;
-    canvas.style.left = `${Math.max(0, Math.floor((w - canvas.width) / 2)) / dpr}px`;
-    canvas.style.top = `${Math.max(0, Math.floor((h - canvas.height) / 2)) / dpr}px`;
-    ctx.imageSmoothingEnabled = false;
-
+    const draw = setStage($<HTMLCanvasElement>('screen'), fit, w, h);
     const period = 1000 / fps;
     let due = 0;
     while (on) {
@@ -145,8 +186,7 @@ async function show(): Promise<void> {
       const frame = queue.take();
       if (!frame) continue;
       due = Math.max(due + period, now + period / 2);
-      smallCtx.putImageData(new ImageData(frame.pixels, frame.width, frame.height), 0, 0);
-      ctx.drawImage(small, 0, 0, canvas.width, canvas.height);
+      draw(frame);
     }
     if (failure) throw new Error(failure);
   } catch (e) {
@@ -162,7 +202,86 @@ async function show(): Promise<void> {
     button.disabled = false;
   }
 }
-$('show').onclick = () => void show();
+
+/** Shows still pictures, one at a time, for as long as it takes to photograph them. */
+async function showStill(): Promise<void> {
+  const [stage, controls] = [$('stage'), $('controls')];
+  const canvas = $<HTMLCanvasElement>('screen');
+  const file = toSend();
+  let queue: FrameQueue | undefined;
+  let wake: WakeLockSentinel | undefined;
+  stage.hidden = controls.hidden = false;
+  stage.classList.add('steady');
+  await stage.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {});
+  const over = new AbortController();
+  const { signal } = over;
+  try {
+    const payload = await payloadOf(file);
+    await nextPaint();
+    const dpr = devicePixelRatio;
+    const w = Math.floor(stage.clientWidth * dpr);
+    const h = Math.floor(stage.clientHeight * dpr) - Math.ceil(controls.offsetHeight * dpr);
+    const plan = planFor(payload, w, h);
+    const draw = setStage(canvas, plan, w, h);
+    let failure: string | undefined;
+    queue = new FrameQueue(payload, plan, (m) => {
+      failure = m;
+      over.abort();
+    });
+    const frames: EncodedFrame[] = [];
+    let at = 0;
+    const go = async (to: number): Promise<void> => {
+      at = Math.max(0, to);
+      const mine = at;
+      while (frames.length <= mine && !signal.aborted) frames.push(await queue!.wait());
+      if (mine !== at || signal.aborted) return;
+      draw(frames[mine]);
+      const { pictures } = plan;
+      // Every picture holds new blocks, so there is always another one for a photo that went wrong.
+      $('which').textContent =
+        at < pictures ? `Picture ${at + 1} of ${pictures}` : `Spare picture ${at + 1 - pictures}`;
+      $('previous').hidden = at === 0;
+      $('next').textContent = at + 1 < pictures ? 'Next' : 'Spare picture';
+    };
+    $('previous').onclick = () => void go(at - 1);
+    $('next').onclick = () => void go(at + 1);
+    $('close').onclick = () => over.abort();
+    $('picture').onclick = () =>
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const name = `${file.name.replace(/\.[^.]*$/, '')}-${at + 1}.png`;
+        void saveFile(new File([blob], name, { type: 'image/png' })).catch(() => {});
+      });
+    addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Escape') over.abort();
+        if (e.key === 'ArrowLeft') void go(at - 1);
+        if (e.key === 'ArrowRight') void go(at + 1);
+      },
+      { signal },
+    );
+    document.addEventListener(
+      'fullscreenchange',
+      () => !document.fullscreenElement && over.abort(),
+      { signal },
+    );
+    wake = await navigator.wakeLock?.request('screen').catch(() => undefined);
+    void go(0);
+    if (!signal.aborted) await new Promise((r) => signal.addEventListener('abort', r));
+    if (failure) throw new Error(failure);
+  } catch (e) {
+    $('chosen').textContent = `Could not send: ${message(e)}`;
+  } finally {
+    over.abort();
+    queue?.stop();
+    void wake?.release();
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    stage.classList.remove('steady');
+    stage.hidden = controls.hidden = true;
+  }
+}
+$('show').onclick = () => void (isStill() ? showStill() : show());
 
 // ---------------------------------------------------------------- receive
 
@@ -181,6 +300,24 @@ const fpsOf = (video: HTMLVideoElement): number =>
 let scan: { stop(): void } | undefined;
 let received: File | undefined;
 
+/** Unpacks a finished transfer and offers it. Throws unless the checksum matches. */
+async function arrive(assembler: SnowAssembler): Promise<void> {
+  received = await unpackFile(assembler.result());
+  $('status').textContent =
+    `${received.name} arrived whole: ${kb(received.size)}, checksum matches.`;
+  $('save').hidden = $('copy').hidden = false;
+}
+const showNumbers = (): void =>
+  $('numbers').replaceChildren(
+    ...numbers.map(([k, v]) => {
+      const [row, dt, dd] = ['div', 'dt', 'dd'].map((tag) => document.createElement(tag));
+      dt.textContent = k;
+      dd.textContent = v;
+      row.append(dt, dd);
+      return row;
+    }),
+  );
+
 async function receive(): Promise<void> {
   const status = $('status');
   const video = $<HTMLVideoElement>('video');
@@ -189,6 +326,7 @@ async function receive(): Promise<void> {
   let failure: string | undefined;
   scan = { stop: () => (on = false) };
   received = undefined;
+  album = undefined;
   $('save').hidden = $('copy').hidden = true;
   $('camera').textContent = 'Stop camera';
   $('progress').style.width = '0';
@@ -238,9 +376,7 @@ async function receive(): Promise<void> {
       ['Work per picture', `${(totals.ms / totals.captures).toFixed(0)} ms`],
       ['Read by', intake.pool.chip === 'gpu' ? 'graphics chip' : 'processor'],
     ];
-    $('numbers').innerHTML = numbers
-      .map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`)
-      .join('');
+    showNumbers();
   };
 
   try {
@@ -282,9 +418,7 @@ async function receive(): Promise<void> {
     }
     if (failure) throw new Error(failure);
     if (intake.assembler.complete) {
-      received = await unpackFile(intake.assembler.result());
-      status.textContent = `${received.name} arrived whole: ${kb(received.size)}, checksum matches.`;
-      $('save').hidden = $('copy').hidden = false;
+      await arrive(intake.assembler);
     } else status.textContent = 'Stopped.';
   } catch (e) {
     const name = e instanceof Error ? e.name : '';
@@ -331,6 +465,63 @@ async function openIntake(onWait: () => void, onError: (m: string) => void): Pro
   }
 }
 $('camera').onclick = () => (scan ? scan.stop() : void receive());
+
+/** What the photos so far have given, until the file is whole. */
+let album: SnowAssembler | undefined;
+
+async function receivePhotos(files: File[]): Promise<void> {
+  scan?.stop();
+  const status = $('status');
+  const [button, camera] = [$<HTMLButtonElement>('photo'), $<HTMLButtonElement>('camera')];
+  button.disabled = camera.disabled = true;
+  $('save').hidden = $('copy').hidden = true;
+  $('chip-note').textContent = '';
+  received = undefined;
+  const assembler = (album ??= new SnowAssembler());
+  let advice = '';
+  try {
+    for (const [i, file] of files.entries()) {
+      status.textContent =
+        files.length > 1 ? `Reading photo ${i + 1} of ${files.length}.` : 'Reading the photo.';
+      try {
+        const image = await openPhoto(file);
+        const before = assembler.bytesReceived;
+        const c = await readPhoto(image, assembler);
+        advice = advisePhoto(c, assembler.bytesReceived !== before, assembler.progress);
+        numbers = [
+          ['Received', kb(assembler.bytesReceived)],
+          ['Of', kb(assembler.totalBytes ?? 0)],
+          ['Photo', `${image.width} x ${image.height}`],
+          ['Blocks read', String(c.decoded)],
+          ['Pixels per dot', c.locked ? c.pitch.toFixed(2) : 'none'],
+          ['Signal', c.locked ? `${c.snr.toFixed(1)} dB` : 'none'],
+          ['Time taken', `${(c.ms / 1000).toFixed(1)} s`],
+        ];
+        showNumbers();
+      } catch (e) {
+        advice = `Could not read ${file.name}: ${message(e)}`;
+      }
+      $('progress').style.width = `${assembler.progress * 100}%`;
+      if (assembler.complete) break;
+    }
+    $('copy').hidden = numbers.length === 0;
+    if (assembler.complete) {
+      album = undefined;
+      await arrive(assembler);
+    } else status.textContent = advice;
+  } catch (e) {
+    status.textContent = `Stopped: ${message(e)}`;
+  } finally {
+    button.disabled = camera.disabled = false;
+  }
+}
+$('photo').onclick = () => $('photos').click();
+$<HTMLInputElement>('photos').onchange = (e) => {
+  const input = e.target as HTMLInputElement;
+  const files = [...(input.files ?? [])];
+  input.value = ''; // so that the same photo can be chosen again
+  if (files.length > 0) void receivePhotos(files);
+};
 
 $('copy').onclick = () =>
   void navigator.clipboard
@@ -537,6 +728,6 @@ $('run').onclick = () => void check();
   encoder.frame(0).forEach((v, i) => pixels.data.set([v, v, v, 255], i * 4));
   still.getContext('2d')!.putImageData(pixels, -CELL, -CELL);
 }
-describe();
+void describe();
 const wanted = location.hash.slice(1);
 if (tabs.some((t) => t.dataset.tab === wanted)) open(wanted);

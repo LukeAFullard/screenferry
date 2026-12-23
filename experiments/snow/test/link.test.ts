@@ -86,6 +86,21 @@ describe('screen to camera', { timeout: 30_000 }, () => {
     expect(send({ bytes: 6_000, camera: { lens: -0.02 }, receiver })).toBeLessThan(12);
     expect(send({ bytes: 6_000, cols: 13, rows: 8, receiver })).toBeLessThan(12);
   });
+  it.each([
+    ['from the side', { yaw: 25, fill: 0.8 }],
+    ['at an angle', { tilt: 20, fill: 0.7 }],
+    ['from far away', { fill: 0.45 }],
+  ])('reads a single photo taken %s', (_, view) => {
+    const encoder = new SnowEncoder(new Uint8Array(8_000).fill(7), { cols: 30, rows: 17 });
+    const { width, height } = encoder.layout;
+    const grid = encoder.frame(0);
+    const camera = { width: 1344, height: 1008, oversample: 1, jpeg: 90, ...view };
+    const photo = new Channel(camera).capture(0, () => ({ grid, width, height, margin: MARGIN }));
+    const read = new SnowReceiver({ patient: true }).process(photo);
+    const assembler = new SnowAssembler();
+    read.symbols.forEach((s) => assembler.add(s));
+    expect(assembler.result()).toEqual(new Uint8Array(8_000).fill(7));
+  });
   it('finds nothing in pictures without a sender', () => {
     const next = xorshift32(5);
     const receiver = new SnowReceiver();

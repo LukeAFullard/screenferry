@@ -97,6 +97,40 @@ they come. On the simulated captures it reads the same blocks as the processor's
 receiver, give or take a few hopeless ones. The demo times both on the device at
 hand and uses the faster, and goes back to the processor if the chip fails.
 
+## A file in one photo
+
+Under **Send**, **Still** shows a picture that stands still. Photograph it with
+any camera app and open the photo under **Receive**, or point the live camera
+there at it. Nothing flickers. The page makes the dots as large as the file
+allows. What one photo holds, on a screen that shows a dot as 2 x 2 pixels:
+
+| Screen                       | Black and white | Four greys |
+| ---------------------------- | --------------- | ---------- |
+| 1920 x 1080                  | 29 KB           | 60 KB      |
+| 3024 x 1964, or 3840 x 2160  | 74 KB           | 148 KB     |
+
+A larger file becomes several pictures, to photograph in any order. Every
+picture has its own blocks, so a spare one stands in for any that went wrong.
+**Save picture** gives a PNG, and the page reads that too.
+
+Simulated photos, hand-held and saved as JPEG, 12 megapixels unless it says
+otherwise. All read whole:
+
+- 150 KB in four greys, three different shots out of three; 75 KB in black and
+  white with the screen filling only 60 % of the photo.
+- 60 KB with the "hard" camera: dim, shaky, soft and tilted.
+- 30 KB in photos of only 3 megapixels: with the reflection of a lamp, from 25
+  degrees to the side, turned by 25 degrees, over- and underexposed, or with dots
+  only 1.2 pixels wide.
+- Photos of 24 and 48 megapixels, and one shrunk to 1600 pixels.
+
+From 40 degrees to the side it finds nothing. Four greys do not survive a harsh
+contrast curve, which some phones may apply. The simulator knows nothing of
+colour filters on the sensor or of phones that merge several shots into one.
+
+A photo has no next picture to make up for it, so the receiver's `patient` option
+spends up to a few seconds on finding the corners where the quick search fails.
+
 ## A file inside a video
 
 The **Video** tab puts a file inside a video clip: whoever films the screen while
@@ -183,11 +217,18 @@ Playwright, or a browser of your own to open the page it serves. CI does not
 run it.
 
 ```bash
+node experiments/snow/tools/check-photo.mjs photos
+```
+
+photographs the page's still pictures with the simulated phone, saves the photos
+in `photos`, and gives them back to the page. The same goes for this one:
+
+```bash
 node experiments/snow/tools/check-video.mjs clip.mp4 videos
 ```
 
 makes a video in every look with the built page, and saves them in `videos`
-(needs Playwright; CI does not run it either). To compress one again and film it:
+(both need Playwright; CI does not run them). To compress one again and film it:
 
 ```bash
 node experiments/snow/sim/watch.ts videos/panel.mp4 videos/inside.bin mbps=5 height=720

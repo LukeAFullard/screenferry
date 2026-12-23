@@ -4,7 +4,7 @@ import type { Capture, DecodePool } from './pools.ts';
 
 /** Feeds captures through the workers and rebuilds the payload. */
 export class Intake {
-  readonly assembler = new SnowAssembler();
+  readonly assembler: SnowAssembler;
   pool: DecodePool;
   readonly totals = { captures: 0, locked: 0, tried: 0, decoded: 0, ms: 0 };
   private readonly finished = new Set<number>();
@@ -13,7 +13,8 @@ export class Intake {
   first = 0;
   last = 0;
 
-  constructor(pool: DecodePool) {
+  constructor(pool: DecodePool, assembler = new SnowAssembler()) {
+    this.assembler = assembler;
     this.pool = pool;
   }
 

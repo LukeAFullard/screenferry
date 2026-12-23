@@ -3,7 +3,7 @@ import { SnowReceiver, type CaptureReport, type LumaImage } from '../src/receive
 
 export type DecodeRequest =
   /** Read a share of every image on the processor, or all of it on the graphics chip. */
-  | { start: { part: number; parts: number } | 'gpu' }
+  | { start: { part: number; parts: number; patient?: boolean } | 'gpu' }
   | { image: LumaImage }
   /** Blocks other workers (or the outer code) already have. */
   | { done: { generation: number; id: number }[] };
